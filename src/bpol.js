@@ -145,18 +145,23 @@ function loadNet(file){
   const m = JSON.parse(fs.readFileSync(file, 'utf8'));
   if (JSON.stringify(m.s_cols) !== JSON.stringify(S_COLS) || JSON.stringify(m.c_cols) !== JSON.stringify(C_COLS))
     throw new Error('bpol.json の列が bpol.js と違う (学習し直すこと)');
-  const prep = L => L.map(l => ({ w: l.w.map(r => Float32Array.from(r)), b: Float32Array.from(l.b), act: l.act }));
+  // 重みは 1 本の Float32Array に並べる (行ごとの配列の配列より約 2 倍速い)。W[j*nin + i] = w[j][i]
+  const prep = L => L.map(l => {
+    const nout = l.w.length, nin = l.w[0].length, W = new Float32Array(nout * nin);
+    for (let j = 0; j < nout; j++) W.set(l.w[j], j * nin);
+    return { W, nin, nout, b: Float32Array.from(l.b), relu: l.act === 'relu' };
+  });
   return { D: prep(m.D), R: prep(m.R), L: m.L ? prep(m.L) : null, extra: !!m.extra,
            chW: Float32Array.from(m.ch_w), stick: +m.stick_bias || 0, meta: m };
 }
 function mlp(L, x){
   let h = x;
   for (const l of L){
-    const o = new Float32Array(l.b.length);
-    for (let j = 0; j < o.length; j++){
-      const w = l.w[j]; let s = l.b[j];
-      for (let i = 0; i < h.length; i++) s += w[i] * h[i];
-      o[j] = (l.act === 'relu' && s < 0) ? 0 : s;
+    const o = new Float32Array(l.nout), W = l.W, n = l.nin;
+    for (let j = 0; j < l.nout; j++){
+      let s = l.b[j]; const r = j * n;
+      for (let i = 0; i < n; i++) s += W[r + i] * h[i];
+      o[j] = (l.relu && s < 0) ? 0 : s;
     }
     h = o;
   }
@@ -177,18 +182,18 @@ const _buf = { x: null, h: [] };
 function _work(net, NX){
   const n = C_DIM + NX;
   if (!_buf.x || _buf.x.length !== n) _buf.x = new Float32Array(n);
-  if (_buf.h.length !== net.R.length) _buf.h = net.R.map(l => new Float32Array(l.b.length));
-  if (!_buf.hs || _buf.hs.length !== net.R[0].b.length) _buf.hs = new Float32Array(net.R[0].b.length);
+  if (_buf.h.length !== net.R.length) _buf.h = net.R.map(l => new Float32Array(l.nout));
+  if (!_buf.hs || _buf.hs.length !== net.R[0].nout) _buf.hs = new Float32Array(net.R[0].nout);
   return _buf;
 }
 function scores(net, S, cands, current){
   const D = desireOf(net, S);
   const NX = net.extra ? 2 : 0, B = _work(net, NX), x = B.x, R = net.R, L = net.L ? net.L[0] : null;
   // R の 1 層目の状態の側
-  const l0 = R[0], hs = B.hs;
+  const l0 = R[0], hs = B.hs, W0 = l0.W, n0 = l0.nin;
   for (let j = 0; j < hs.length; j++){
-    const w = l0.w[j]; let v = l0.b[j];
-    for (let i = 0; i < S_DIM; i++) v += w[i] * S[i];
+    let v = l0.b[j]; const r = j * n0;
+    for (let i = 0; i < S_DIM; i++) v += W0[r + i] * S[i];
     hs[j] = v;
   }
   const out = new Float32Array(cands.length);
@@ -197,23 +202,24 @@ function scores(net, S, cands, current){
     if (NX){ x[C_DIM] = x[I_DIST] * (0.6 + S[I_FAT]); x[C_DIM + 1] = x[I_PRICE] * S[I_THR]; }
     // 1 層目 = 状態の側 + 候補の側
     let h = B.h[0];
+    const nx = x.length;
     for (let j = 0; j < h.length; j++){
-      const w = l0.w[j]; let v = hs[j];
-      for (let i = 0; i < x.length; i++) v += w[S_DIM + i] * x[i];
-      h[j] = (l0.act === 'relu' && v < 0) ? 0 : v;
+      let v = hs[j]; const r = j * n0 + S_DIM;
+      for (let i = 0; i < nx; i++) v += W0[r + i] * x[i];
+      h[j] = (l0.relu && v < 0) ? 0 : v;
     }
     for (let li = 1; li < R.length; li++){
-      const l = R[li], o = B.h[li];
-      for (let j = 0; j < o.length; j++){
-        const w = l.w[j]; let v = l.b[j];
-        for (let i = 0; i < h.length; i++) v += w[i] * h[i];
-        o[j] = (l.act === 'relu' && v < 0) ? 0 : v;
+      const l = R[li], o = B.h[li], W = l.W, n = l.nin;
+      for (let j = 0; j < l.nout; j++){
+        let v = l.b[j]; const r = j * n;
+        for (let i = 0; i < n; i++) v += W[r + i] * h[i];
+        o[j] = (l.relu && v < 0) ? 0 : v;
       }
       h = o;
     }
     let s = h[0];
     for (let c = 0; c < VEC.NC; c++) s += net.chW[c] * D[c] * cands[k].A[c];
-    if (L){ let v = L.b[0]; const w = L.w[0]; for (let i = 0; i < x.length; i++) v += w[i] * x[i]; s += v; }
+    if (L){ let v = L.b[0]; const W = L.W; for (let i = 0; i < nx; i++) v += W[i] * x[i]; s += v; }
     out[k] = s + (cands[k].key === current ? net.stick : 0);
   }
   return { out, D };
