@@ -14452,6 +14452,7 @@ function bcInitRecorder(){
   const tag=process.env.BC_TAG || `s${process.env.SIM_SEED||CITY_SEED||0}_${Date.now().toString(36)}`;
   _bcRec=new BC.Recorder(BC_DIR, {h:bcCfg.h, w:bcCfg.w, auxDim:bcAuxMeta.auxDim,
     shardSize:BC_SHARD, max:BC_MAX, prefix:tag,
+    runMeta:{seed:+(process.env.SIM_SEED||CITY_SEED||0), cars:FAST_CARS, pop:NUM_AGENTS},
     meta:{render:bcSpec, aux_spec:bcAuxSpec, aux_layout:BC_AUX_LAYOUT,
           // 学習した方策を同じ歩幅で動かすための値。stepAll の pursuit 刻みと同じ
           rot_per_tick:((personaMeta[PERSONA_DEFS[0].id]||{}).rotPerDecision||ROT_PER_DECISION_DEF)/PURSUIT_SUB,
@@ -19193,6 +19194,11 @@ let _branchStartDay = 0;          // 分岐が始まった日 (それ以前の�
 const SIM_FAST      = process.env.SIM_FAST === '1';
 const SIM_FAST_DAYS = Math.max(1, envNum('SIM_FAST_DAYS', 30));
 const SIM_FAST_EVERY= Math.max(1, envNum('SIM_FAST_REPORT_DAYS', 5));  // 何日ごとに報告するか
+// 早送りでも車を走らせる (既定 OFF)。車は renderLoop の中で動くので、描画しない早送りでは
+// **1 台も走らない** (cars が空のまま)。歩き方の記録 (BC_RECORD) と比較 (tools/bc-eval.js) で
+// 「車道の手前で待つ」を出すために使う。stepTraffic は Math.random で湧かせるので、
+// ON にすると同じ種でも結果は揃わない (決定性の確認には使わないこと)。
+const FAST_CARS     = process.env.FAST_CARS === '1';
 
 // 世界の状態をひとつの数にする。**決定性の確認に使う**。
 //   同じ種・同じ地点から回して、同じ tick 数でここが一致すれば再現できている。
@@ -19325,6 +19331,7 @@ async function fastRun(){
   for(let i=0;i<total;i++){
     await stepAll();
     _simTicks++;
+    if(FAST_CARS) stepTraffic(TICK/1000);   // 通常運転と同じく 1tick = TICK ミリ秒ぶん走らせる
     if(WALK_EVAL) walkEvalTick();
     // BC の記録が上限に達したら、それ以上回しても何も増えないので切り上げる
     if(_bcRec && _bcRec.done){ console.log(`[BC] 記録が上限に達したので ${i+1}tick で早送りを打ち切ります`); break; }

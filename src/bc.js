@@ -115,6 +115,7 @@ class Recorder {
     this.max = opt.max || Infinity;
     this.prefix = opt.prefix || 'shard';
     this.meta = opt.meta || {};           // 索引に残す設定 (描画・aux・行動の大きさ)
+    this.runMeta = opt.runMeta || {};     // shard ごとに残す run の条件 (種・車の有無)。混ぜて学習するときの仕分け用
     this.total = 0; this.counts = [0, 0, 0];
     this.done = false; this._seq = 0; this._agents = new Map();
     fs.mkdirSync(dir, { recursive: true });
@@ -171,7 +172,7 @@ class Recorder {
     Object.assign(idx, { actions: ACTIONS, info_cols: INFO_COLS, img_h: this.H, img_w: this.W,
                          aux_dim: this.A }, this.meta);
     idx.shards = idx.shards.filter(s => s.name !== name);
-    idx.shards.push({ name, n, run: this.prefix });
+    idx.shards.push(Object.assign({ name, n, run: this.prefix }, this.runMeta));
     idx.total = idx.shards.reduce((s, x) => s + x.n, 0);
     fs.writeFileSync(ip, JSON.stringify(idx, null, 1));
   }
