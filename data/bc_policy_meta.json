@@ -47,27 +47,31 @@
  "rot_per_tick": 0.04363323129985824,
  "expert": "naturalWalk",
  "world": "ALIGNED",
- "stop_threshold": 0.65,
+ "stop_threshold": 0.55,
  "stop_speed": 0.05,
  "turn_max": 4.0,
  "trained_on": {
-  "n": 15307,
-  "dagger": 8000,
+  "n": 23307,
+  "dagger": 16000,
   "runs": [
    "d1s1234",
    "d1s4242",
    "d1s7",
    "d1s99",
+   "d2s1234",
+   "d2s4242",
+   "d2s7",
+   "d2s99",
    "s1234",
    "s4242",
    "s7",
    "s99"
   ],
-  "val_acc": 0.8201720093823299,
-  "speed_mae": 0.12323079258203506,
-  "turn_mae": 0.4640340805053711,
-  "stop_recall": 0.8213166144200627,
-  "stop_precision": 0.9011177987962167
+  "val_acc": 0.820455713551482,
+  "speed_mae": 0.1276797205209732,
+  "turn_mae": 0.48567628860473633,
+  "stop_recall": 0.8388297872340426,
+  "stop_precision": 0.8383838383838383
  },
- "trained_at": "2026-10-31T00:13:54"
+ "trained_at": "2026-10-31T00:29:31"
 }
