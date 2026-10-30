@@ -4,6 +4,7 @@
 //
 //   node tools/bc-eval.js [--days=1] [--pop=100] [--seed=4242] [--model=data/bc_policy.onnx] [--model2=<path>] [--cars]
 //
+//   WALK_SKILLS=1 node tools/bc-eval.js … お手本の歩き方をスキル (運ぶ・散歩) で変えて比べる (環境変数は子に渡る)
 //   --cars … 早送りでも車を走らせる (FAST_CARS=1)。車は描画ループで動くので、付けないと 1 台も走らず
 //            「車との接触」は常に 0 になる。車は Math.random で湧くので、付けると run ごとに結果が揺れる。
 //
@@ -86,6 +87,13 @@ function run(tag, extra, port){
   for(const [label,f] of rows)
     console.log(`  ${label.padEnd(22)}${R.map(r=>String(r.ev?f(r.ev):'-').padStart(10)).join('')}`);
   console.log(`  ${'実時間 (秒)'.padEnd(22)}${R.map(r=>r.secs.toFixed(0).padStart(10)).join('')}`);
+  // スキル別 (WALK_SKILLS=1 で歩き方が変わる)。速さ / 人と接触していた割合
+  const sks=[...new Set(R.flatMap(r=>r.ev&&r.ev.bySkill?Object.keys(r.ev.bySkill):[]))];
+  if(sks.length>1){
+    console.log('\n  スキル別  速さ (セル/tick) / 人と接触 %  (歩いた tick)');
+    for(const k of sks) console.log(`  ${k.padEnd(22)}${R.map(r=>{const b=r.ev&&r.ev.bySkill&&r.ev.bySkill[k];
+      return (b?`${b.speed.toFixed(3)}/${b.contactPct}`:'-').padStart(10);}).join('')}   (${R.map(r=>(r.ev&&r.ev.bySkill&&r.ev.bySkill[k]||{}).walking||0).join(' / ')})`);
+  }
   console.log('\n[BcEvalJSON] '+JSON.stringify(Object.fromEntries(R.map(r=>[r.tag, r.ev]))));
   fs.rmSync(TMP, {recursive:true, force:true});
 })();

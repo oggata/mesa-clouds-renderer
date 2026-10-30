@@ -14450,13 +14450,32 @@ function computeWalkAux(a){
 // 自然な歩行。向きと速度を決めて a に書き、行動 0 (前進) を返す。
 //   ★ 待っているときは stall を進めない。足を止めているのは詰まりではないので、
 //     ここを混同すると「縁石で待つ → 詰まり判定 → 経路引き直し」で永久に渡れなくなる。
+// ── 歩き方のスキル (D 層の「スキルの種類」) ──
+//   walk   … ふつうに歩く
+//   carry  … 荷物を担いで運ぶ (配達員が箱を持っている間)。人との間を広くとり、曲がり方を穏やかにし、急がない
+//   stroll … 散歩・ウィンドウショッピングなど、歩くこと自体が娯楽 (pastime の walk:true)。ゆっくり、人に道を譲る
+// ★ WALK_SKILLS=1 のときだけお手本 (naturalWalk) の歩き方が変わる。既定はどのスキルも walk と同じ歩き方
+//   (既定の挙動を変えないため)。D 層の方策 (MOVE_MODE=bc) は観測にスキルの種類を受け取り、
+//   1 つの方策ですべてのスキルを歩く (src/bc.js / colab/bc_walk_policy.ipynb)。
+// 「並んで歩く」はまだ無い: 誰と誰が連れ立つかを決める仕組み (B 層 / 社交) が先に要るため。
+const WALK_SKILLS = process.env.WALK_SKILLS === '1';
+const SKILLS = ['walk', 'carry', 'stroll'];
+const walkSkillOf = a => (a.deliv && a.deliv.box) ? 'carry' : (ptActive(a) && a.pastime && a.pastime.walk) ? 'stroll' : 'walk';
+const SKILL_CFG = {
+  walk:   {cfg:WALK_CFG, cap:1},
+  carry:  {cfg:Object.assign({}, WALK_CFG, {sepRange:WALK_CFG.sepRange*1.35, sepGain:WALK_CFG.sepGain*1.6,
+                                           turnRate:WALK_CFG.turnRate*0.75}), cap:envNum('WALK_CARRY_CAP', 0.8)},
+  stroll: {cfg:Object.assign({}, WALK_CFG, {sepGain:WALK_CFG.sepGain*1.25}), cap:envNum('WALK_STROLL_CAP', 0.65)},
+};
+
 // お手本の答え (向き・速さ・待つか) を出すだけで、a には何も書かない。
 //   naturalWalk と、DAgger の記録 (bc で歩いている人に「お手本ならどうしたか」を聞く) の両方がここを通る。
 //   近傍は neighborsClosest (乱数を引かない入口)、WALK.step も a を書き換えないので、聞くだけなら街は変わらない。
 function naturalWalkPlan(a, move, rot){
+  const sk = WALK_SKILLS ? SKILL_CFG[walkSkillOf(a)] : null, cfg = sk ? sk.cfg : WALK_CFG;
   // 社交用のランダムな近傍抽出ではなく、最も近い人を安定して拾う。
   // 混雑時にも目の前の相手を確実に避けられ、進行方向が tick ごとに揺れない。
-  SOC.neighborsClosest(SOC_STATE, a, _walkNear, WALK_NEAR_MAX, WALK_CFG.sepRange);
+  SOC.neighborsClosest(SOC_STATE, a, _walkNear, WALK_NEAR_MAX, cfg.sepRange);
   _walkCars.length=0;
   if(cars && cars.length){
     for(const c of cars){
@@ -14464,11 +14483,13 @@ function naturalWalkPlan(a, move, rot){
         _walkCars.push(c);
     }
   }
-  return WALK.step(WALK_CFG, a, {
+  const r=WALK.step(cfg, a, {
     near:_walkNear, cars:_walkCars, move, rot,
     onRoadway:onRoadwayAt,
     passable:(x,y,th,d)=>passableToward(x,y,th,d),
   });
+  if(sk && sk.cap<1) r.speed=Math.min(r.speed, sk.cap);   // 急がない (運ぶ・散歩)
+  return r;
 }
 function naturalWalk(a, move, rot){
   const r=naturalWalkPlan(a, move, rot);
@@ -14537,6 +14558,7 @@ const BC_RECORD = process.env.BC_RECORD === '1';
 const BC_DAGGER = BC_RECORD && MOVE_MODE === 'bc';
 const BC_ON     = BC_RECORD || MOVE_MODE === 'bc';
 const BC_EVERY  = Math.max(1, Math.round(envNum('BC_EVERY', 5)));      // 1 人を何 tick ごとに撮るか
+const BC_SKILL_EVERY = Math.max(1, Math.round(envNum('BC_SKILL_EVERY', 10)));   // 運ぶ・散歩の人 (WALK_SKILLS=1 のとき)
 const BC_MAX    = Math.max(1, Math.round(envNum('BC_MAX', 5000)));     // 上限サンプル数 (ディスク対策)
 const BC_SHARD  = Math.max(50, Math.round(envNum('BC_SHARD', 1000)));  // 1 ファイルの件数
 const BC_DIR    = process.env.BC_DIR ? path.resolve(process.env.BC_DIR) : path.join(__dirname, 'data', 'bc');
@@ -14581,10 +14603,15 @@ function bcCfgFromSpec(s){
           sky:s.sky_rgb.map(v=>v/255), floor:s.floor_rgb.map(v=>v/255)};
 }
 // 実際に使う描画と aux。推論時はモデルの meta に書かれたものを正とする (loadBcPolicy)。
-let bcSpec=null, bcCfg=null, bcAuxSpec=BC_AUX_SPEC, bcAuxMeta=null;
+let bcSpec=null, bcCfg=null, bcAuxSpec=BC_AUX_SPEC, bcAuxMeta=null, bcSkills=null;
+// aux の次元 = buildAux の 16 + スキルの種類 (aux_spec.skills があるときだけ one-hot で後ろに足す)
+const bcAuxDim = () => bcAuxMeta.auxDim + (bcSkills ? bcSkills.length : 0);
+// 記録するときの aux の設定。WALK_SKILLS=1 ならスキルの種類も観測に入れる (お手本の歩き方がスキルで変わるので)
+const bcAuxSpecNow = () => WALK_SKILLS ? Object.assign({}, BC_AUX_SPEC, {skills:SKILLS}) : BC_AUX_SPEC;
 function bcSetup(spec, auxSpec){
   bcSpec=spec; bcCfg=bcCfgFromSpec(spec);
   bcAuxSpec=auxSpec; bcAuxMeta=buildPersonaMeta(auxSpec);
+  bcSkills=auxSpec.skills ? auxSpec.skills.slice() : null;
 }
 const _bcQ = v => v<=0 ? 0 : v>=1 ? 255 : Math.round(v*255);
 // 1 人ぶんの観測。**記録と推論の両方がここを通る。**
@@ -14596,8 +14623,13 @@ function bcObserve(a){
   // buildAux は walk 観測を作るついでに a.crowdL などを書き換える (computeWalkAux)。
   // 観測は「見るだけ」にしたいので、書き換わる 4 つを退避して戻す。
   const sv0=a.crowdL, sv1=a.crowdR, sv2=a.carTtc, sv3=a.walkTick;
-  const aux=buildAux(a, bcAuxMeta);
+  let aux=buildAux(a, bcAuxMeta);
   a.crowdL=sv0; a.crowdR=sv1; a.carTtc=sv2; a.walkTick=sv3;
+  if(bcSkills){
+    const ax=new Float32Array(aux.length+bcSkills.length); ax.set(aux, 0);
+    const k=bcSkills.indexOf(walkSkillOf(a)); ax[aux.length+(k<0?0:k)]=1;
+    aux=ax;
+  }
   return {img, aux, x:a.x, y:a.y, th:a.th};
 }
 
@@ -14614,15 +14646,16 @@ function bcInitRecorder(){
   }
   // DAgger は loadBcPolicy が meta の描画・aux で bcSetup 済み。**撮り足す絵は真似た住民が見ている絵**なので
   // 作り直さない (既定値で作り直すと、古いデータと違う設定のモデルで撮ったときに食い違う)
-  if(!BC_DAGGER) bcSetup(bcRenderSpec(), BC_AUX_SPEC);
+  if(!BC_DAGGER) bcSetup(bcRenderSpec(), bcAuxSpecNow());
   const seed=+(process.env.SIM_SEED||CITY_SEED||0);
   const tag=process.env.BC_TAG || `${BC_DAGGER?'d':''}s${seed}_${Date.now().toString(36)}`;
-  _bcRec=new BC.Recorder(BC_DIR, {h:bcCfg.h, w:bcCfg.w, auxDim:bcAuxMeta.auxDim,
+  _bcRec=new BC.Recorder(BC_DIR, {h:bcCfg.h, w:bcCfg.w, auxDim:bcAuxDim(),
     shardSize:BC_SHARD, max:BC_MAX, prefix:tag,
     // dagger … 真似た住民が歩いた場面 (ラベルはお手本に聞いた答え)。policy … そのとき歩かせたモデル
     runMeta:Object.assign({seed, cars:FAST_CARS, pop:NUM_AGENTS},
                           BC_DAGGER ? {dagger:1, policy:path.basename(_bcModelPath)} : {}),
-    meta:{render:bcSpec, aux_spec:bcAuxSpec, aux_layout:BC_AUX_LAYOUT,
+    meta:{render:bcSpec, aux_spec:bcAuxSpec, aux_layout:bcSkills ? Object.assign({}, BC_AUX_LAYOUT, {skill:bcSkills.length}) : BC_AUX_LAYOUT,
+          walk_skills:WALK_SKILLS,
           // 学習した方策を同じ歩幅で動かすための値。stepAll の pursuit 刻みと同じ
           rot_per_tick:((personaMeta[PERSONA_DEFS[0].id]||{}).rotPerDecision||ROT_PER_DECISION_DEF)/PURSUIT_SUB,
           pursuit_sub:PURSUIT_SUB, every:BC_EVERY, expert:WALK_NATURAL?'naturalWalk':'pursueAction',
@@ -14634,7 +14667,7 @@ function bcInitRecorder(){
   // 早送りの最後は process.exit なので、書きかけの shard はここで必ず書く
   process.on('exit', ()=>{ try{ _bcRec.flush(); }catch(e){ console.error('[BC] flush:', e.message); } });
   console.log(`[BC] 記録 ON${BC_DAGGER?' (DAgger: '+path.basename(_bcModelPath)+' で歩かせる)':''} → ${BC_DIR} `
-    + `(${bcCfg.w}x${bcCfg.h} RGB + aux${bcAuxMeta.auxDim}, `
+    + `(${bcCfg.w}x${bcCfg.h} RGB + aux${bcAuxDim()}${bcSkills?' (スキル '+bcSkills.join('/')+' を含む)':''}, `
     + `${BC_EVERY}tick ごと, 上限 ${BC_MAX}件, お手本=${WALK_NATURAL?'naturalWalk':'pursueAction'})`);
 }
 // お手本の答え lab = {th: 決めた向き, speed, wait, why, gait, learner?} をラベルにして 1 件書く。
@@ -14689,6 +14722,7 @@ async function loadBcPolicy(){
     // 描画と aux は**学習データを撮ったときの設定**を使う (ノートブックが index.json から写す)。
     // meta が無い古いモデルだけ既定値で動かす。
     bcSetup(m.render||bcRenderSpec(), m.aux_spec||BC_AUX_SPEC);
+    if(bcSkills && !WALK_SKILLS) console.log('[BC] このモデルはスキルの種類 ('+bcSkills.join('/')+') を見る。お手本と比べるなら WALK_SKILLS=1');
     if(!m.render) console.warn('[BC] meta に render が無い → 既定の描画で推論 (学習時とずれていないか確かめること)');
     const sess=await ort.InferenceSession.create(mp, ORT_OPTS);
     const ins=sess.inputNames, outs=sess.outputNames;
@@ -14704,7 +14738,7 @@ async function loadBcPolicy(){
     //   無ければ従来どおり速さから決める (足が遅いほど速く向き直る)
     bcOutTurn=outs.find(n=>/turn/i.test(n))||null;
     bcStopThr=process.env.BC_STOP_P!=null ? envNum('BC_STOP_P', 0.5) : (m.stop_threshold!=null ? +m.stop_threshold : 0.5);
-    const H=bcCfg.h, W=bcCfg.w, A=bcAuxMeta.auxDim;
+    const H=bcCfg.h, W=bcCfg.w, A=bcAuxDim();
     await sess.run({[bcInImg]:new ort.Tensor('float32', new Float32Array(3*H*W), [1,3,H,W]),
                     [bcInAux]:new ort.Tensor('float32', new Float32Array(A), [1,A])});
     bcSession=sess;
@@ -14734,7 +14768,9 @@ async function bcPrefetch(){
     const a=agents[i];
     if(a.atDoor || MW.isIndoors(a)) continue;           // この tick は歩かない人
     // 人ごとに位相をずらして撮る (同じ tick に全員を撮ると 1 枚ごとの負荷が偏る)
-    const take = rec && (i+stepCount)%BC_EVERY===0;
+    // スキルの種類を撮るときは、運ぶ・散歩の人を BC_SKILL_EVERY tick ごとに多めに撮る (配達員は街に数人しか居ない)
+    const every = (bcSkills && walkSkillOf(a)!=='walk') ? BC_SKILL_EVERY : BC_EVERY;
+    const take = rec && (i+stepCount)%every===0;
     if(inf){
       // DAgger は推論に渡した絵をそのまま記録にも使う (真似た住民が見て判断した絵と 1 画素も違わない)
       const ob=bcObserve(a);
@@ -14743,7 +14779,7 @@ async function bcPrefetch(){
     }else if(take) _bcPending.set(a, bcObserve(a));
   }
   if(!batch.length) return;
-  const N=batch.length, H=bcCfg.h, W=bcCfg.w, HW=H*W, A=bcAuxMeta.auxDim;
+  const N=batch.length, H=bcCfg.h, W=bcCfg.w, HW=H*W, A=bcAuxDim();
   const im=new Float32Array(N*3*HW), ax=new Float32Array(N*A);
   for(let n=0;n<N;n++){
     const g=batch[n][1].img, o=n*3*HW;
@@ -14786,7 +14822,8 @@ const WALK_EVAL_CAR = envNum('WALK_EVAL_CAR', 0.5);   // 車の中心からこ�
 const _wev={ticks:0, walking:0, stalled:0, dist:0, started:0, arrived:0, tripT:[],
             replans:0, unstick:0, sampWalk:0, personContacts:0, carContacts:0, viols0:null,
             onRoad:0, sidewalk:0, crosswalk:0, roadway:0, roadwayXing:0, pivot:0, pivotFlip:0,
-            violWhy:{stop:0, slide:0, same:0}, violAfterStop:0, violFront:{bldg:0, tree:0, other:0}, violBc:0};
+            violWhy:{stop:0, slide:0, same:0}, violAfterStop:0, violFront:{bldg:0, tree:0, other:0}, violBc:0,
+            bySkill:{}};
 let _wevPlan=null;
 // bc で歩いた人が壁へ踏み出した (通れなかった) とき、同じ場面のお手本の答えで分ける。
 //   stop  … お手本なら足を止めて向き直っていた (止まる判定の取りこぼし)
@@ -14837,6 +14874,9 @@ function walkEvalTick(){
       else { _wev.roadway+=stepD; if(RD.maskDegree(mask)>=3) _wev.roadwayXing+=stepD; }
     }
     _wev.dist+=stepD;
+    // スキル別 (運ぶ・散歩・ふつう) の速さと、人との近さ
+    const skB=_wev.bySkill[walkSkillOf(a)] || (_wev.bySkill[walkSkillOf(a)]={walking:0, dist:0, samp:0, near:0});
+    skB.walking++; skB.dist+=stepD;
     a._evx=a.x; a._evy=a.y;
     // 新しい行き先 = 1 回の移動の始まり
     const key=a.navDest ? a.navDest[0]+','+a.navDest[1] : null;
@@ -14845,6 +14885,7 @@ function walkEvalTick(){
     _wev.sampWalk++;
     SOC.neighborsClosest(SOC_STATE, a, _wevNear, 4, WALK_EVAL_R);
     for(const o of _wevNear) if(a.aid<o.aid && !MW.isIndoors(o)) _wev.personContacts++;
+    skB.samp++; for(const o of _wevNear) if(o!==a && !MW.isIndoors(o)) skB.near++;
     for(const c of cars) if(Math.abs(c.x-a.x)<WALK_EVAL_CAR && Math.abs(c.y-a.y)<WALK_EVAL_CAR
                             && Math.hypot(c.x-a.x, c.y-a.y)<WALK_EVAL_CAR){ _wev.carContacts++; break; }
   }
@@ -14877,6 +14918,9 @@ function walkEvalReport(){
     // 接触は「100 人・1 回の見回りあたり」。人数や長さの違う run と並べられるように
     personContacts:+(_wev.personContacts/Math.max(1,_wev.sampWalk)*100).toFixed(2),
     carContacts:+(_wev.carContacts/Math.max(1,_wev.sampWalk)*100).toFixed(2),
+    // スキル別: 歩いている tick の数・速さ (セル/tick)・人と接触していた割合 (%、見回り 1 回あたり)
+    bySkill:Object.fromEntries(Object.entries(_wev.bySkill).map(([k,b])=>[k, {walking:b.walking,
+      speed:+(b.dist/Math.max(1,b.walking)).toFixed(4), contactPct:+(b.near/Math.max(1,b.samp)*100).toFixed(2)}])),
   }));
 }
 
