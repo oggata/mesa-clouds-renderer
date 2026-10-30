@@ -14596,7 +14596,7 @@ function bcRecordStep(a, ob, lab, rot){
 // ── 推論 ──
 let _bcModelPath=null;
 let bcSession=null, bcInImg='image', bcInAux='aux', bcOutLogits=null, bcOutSpeed=null, _bcErrLogged=false;
-let bcOutStop=null, bcStopThr=0.5;
+let bcOutStop=null, bcStopThr=0.5, bcOutTurn=null;
 async function loadBcPolicy(){
   if(MOVE_MODE!=='bc') return;
   const mp=process.env.BC_MODEL ? path.resolve(process.env.BC_MODEL) : path.join(__dirname,'data','bc_policy.onnx');
@@ -14622,6 +14622,9 @@ async function loadBcPolicy(){
     //   (お手本の速さはほぼ 0 か全速の二択。速度 1 本で学ぶと迷う場面で 0.3 くらいに丸まり、
     //    止まらずに壁へ踏み出す)。しきい値はノートブックが検証で選んで meta に書く
     bcOutStop=outs.find(n=>/stop/i.test(n))||null;
+    // 曲がる量の頭も任意 (rot 単位)。お手本は 1tick に rot の 1〜4 倍曲がる (壁沿いに滑るときは歩きながら大きく)。
+    //   無ければ従来どおり速さから決める (足が遅いほど速く向き直る)
+    bcOutTurn=outs.find(n=>/turn/i.test(n))||null;
     bcStopThr=process.env.BC_STOP_P!=null ? envNum('BC_STOP_P', 0.5) : (m.stop_threshold!=null ? +m.stop_threshold : 0.5);
     const H=bcCfg.h, W=bcCfg.w, A=bcAuxMeta.auxDim;
     await sess.run({[bcInImg]:new ort.Tensor('float32', new Float32Array(3*H*W), [1,3,H,W]),
@@ -14629,6 +14632,7 @@ async function loadBcPolicy(){
     bcSession=sess;
     console.log(`[BC] ${path.basename(mp)} OK  in=${bcInImg}(3x${H}x${W}),${bcInAux}(${A})  `
       + `out=${bcOutLogits}${bcOutSpeed?','+bcOutSpeed:''}${bcOutStop?','+bcOutStop+'(≥'+bcStopThr+')':''}`
+      + `${bcOutTurn?','+bcOutTurn:''}`
       + `  ${m.dummy?'(★ 配線確認用のモデル)':''}`);
   }catch(e){
     console.warn('[BC] 読み込み失敗 → pursuit で歩きます:', e.message);
@@ -14672,6 +14676,7 @@ async function bcPrefetch(){
     const out=await bcSession.run({[bcInImg]:new ort.Tensor('float32', im, [N,3,H,W]),
                                    [bcInAux]:new ort.Tensor('float32', ax, [N,A])});
     const lg=out[bcOutLogits].data, sp=bcOutSpeed?out[bcOutSpeed].data:null, st=bcOutStop?out[bcOutStop].data:null;
+    const tn=bcOutTurn?out[bcOutTurn].data:null;
     for(let n=0;n<N;n++){
       // argmax。sampleLogits と違って乱数を引かないので、同じ種の pursuit と並べたときに
       // 歩き方以外の乱数 (欲求・社交・事件) の流れが揃う (tools/bc-eval.js の前提)
@@ -14686,7 +14691,7 @@ async function bcPrefetch(){
         const keep=a._bcPd<0 ? 1 : 2, other=3-keep;
         if(act!==keep && !(act===other && lg[n*3+other]-lg[n*3+keep]>=BC_PIVOT_KEEP)) act=keep;
       }
-      _bcActs.set(a, {act, speed, carTtc});
+      _bcActs.set(a, {act, speed, carTtc, turn: tn ? Math.max(0, Math.min(WALK_CFG.pivotRate, tn[n])) : null});
     }
   }catch(e){
     if(!_bcErrLogged){ console.warn('[BC] 推論失敗 → pursuit へ戻します:', e.message); _bcErrLogged=true; }
@@ -14702,7 +14707,24 @@ const WALK_EVAL_R   = envNum('WALK_EVAL_R', 0.3);     // 人どうしがこれ�
 const WALK_EVAL_CAR = envNum('WALK_EVAL_CAR', 0.5);   // 車の中心からこれ以内 = 接触
 const _wev={ticks:0, walking:0, stalled:0, dist:0, started:0, arrived:0, tripT:[],
             replans:0, unstick:0, sampWalk:0, personContacts:0, carContacts:0, viols0:null,
-            onRoad:0, sidewalk:0, crosswalk:0, roadway:0, roadwayXing:0, pivot:0, pivotFlip:0};
+            onRoad:0, sidewalk:0, crosswalk:0, roadway:0, roadwayXing:0, pivot:0, pivotFlip:0,
+            violWhy:{stop:0, slide:0, same:0}, violAfterStop:0, violFront:{bldg:0, tree:0, other:0}, violBc:0};
+let _wevPlan=null;
+// bc で歩いた人が壁へ踏み出した (通れなかった) とき、同じ場面のお手本の答えで分ける。
+//   stop  … お手本なら足を止めて向き直っていた (止まる判定の取りこぼし)
+//   slide … お手本は歩き続けるが、向きが rot/2 以上違う (壁沿いに少し余分に曲がって滑っていた)
+//   same  … お手本もほぼ同じ向きで歩く (向きの丸め・歩幅の違いで弾かれた)
+function walkEvalViol(a, pth, rot){
+  const r=_wevPlan; if(!r) return;
+  _wev.violBc++;
+  const d=Math.abs(Math.atan2(Math.sin(r.th-a.th), Math.cos(r.th-a.th)));
+  _wev.violWhy[r.speed<BC_STOP ? 'stop' : d>=rot*0.5 ? 'slide' : 'same']++;
+  if(a._bcPrevStop) _wev.violAfterStop++;          // 止まって向き直った直後に歩き出して弾かれた
+  // 一歩先に何があったか (歩道は建物のすぐ脇)
+  const fx=Math.floor(a.x+Math.cos(a.th)*0.4), fy=Math.floor(a.y+Math.sin(a.th)*0.4);
+  const fc=(fx>=0 && fy>=0 && fx<GRID && fy<GRID) ? MAP[fx][fy] : null;
+  _wev.violFront[fc===BUILDING ? 'bldg' : fc===TREE ? 'tree' : 'other']++;
+}
 const _wevNear=[];
 function walkEvalTick(){
   _wev.ticks++;
@@ -14772,6 +14794,8 @@ function walkEvalReport(){
     roadwayXingPct:+(_wev.roadwayXing/Math.max(1,_wev.onRoad)*100).toFixed(1),
     speed:+(_wev.dist/Math.max(1,_wev.walking)).toFixed(4),            // セル/tick (歩いている人の平均)
     replans:_wev.replans, unstick:_wev.unstick, viols:viols-(_wev.viols0||0),
+    // bc の壁への踏み出しを、同じ場面のお手本の答えで分けたもの (bc のときだけ)
+    violBc:_wev.violBc, violWhy:_wev.violWhy, violAfterStop:_wev.violAfterStop, violFront:_wev.violFront,
     // 接触は「100 人・1 回の見回りあたり」。人数や長さの違う run と並べられるように
     personContacts:+(_wev.personContacts/Math.max(1,_wev.sampWalk)*100).toFixed(2),
     carContacts:+(_wev.carContacts/Math.max(1,_wev.sampWalk)*100).toFixed(2),
@@ -14864,6 +14888,8 @@ async function stepAll(){
       action = WALK_NATURAL ? naturalWalk(a, move*gait, rot) // 人をよけ、車を待ち、曲がりながら歩く
                             : pursueAction(a, move, rot);  // 従来の決定論追従
     }else if(bcOut){
+      // WALK_EVAL: 壁へ踏み出したときに「お手本ならどうしたか」で分けるため、同じ場面の答えを取っておく (聞くだけ)
+      if(WALK_EVAL) _wevPlan=naturalWalkPlan(a, move*gait, rot);
       // DAgger: いまの場面でお手本ならどうしたかを聞いて記録する (聞くだけ。歩くのは下の bcOut)。
       //   rot は速さで伸ばす前の値 = pursuit の記録と同じ基準で丸める
       if(BC_DAGGER && _bcRec && _bcPending.size){
@@ -14883,13 +14909,17 @@ async function stepAll(){
       }
       // 止まって向きを変えている = お手本の向き直り (pivot) と同じ。詰まりの数え方は回頭と同じなので変わらない
       a.walkPivot = action!==0 && bcOut.speed!=null && bcOut.speed<BC_STOP;
+      a._bcPrevStop = a._bcPdT===stepCount-1 && !!a._bcWasStop;   // 前の tick に止まっていたか (WALK_EVAL の内訳用)
+      a._bcWasStop = bcOut.speed!=null && bcOut.speed<BC_STOP;
       a._bcPd = a.walkPivot ? (action===1 ? -1 : 1) : 0;   // 次の tick の向き直りの持続 (bcPrefetch) が読む
       a._bcPdT = stepCount;
       a.walkWhy = a.walkPivot ? 'pivot' : action!==0 ? 'turn' : a.walkWait ? 'car' : 'go';   // /walkstat が読む
       // 向き直りの速さもお手本 (walk.js step) と同じ規則にする: 足が遅いほど速く向き直る。
       //   お手本は速度 = 向きのずれから決まる align で、回頭は rot×(turnRate〜pivotRate)。
       //   回頭を rot 固定にすると、止まって向き直る場面 (歩行 tick の 2〜3 割) が 4 倍遅くなる。
-      if(bcOut.speed!=null)
+      //   曲がる量の頭があればそちらを使う (壁沿いに滑るときは歩きながら大きく曲がるので、速さからは決まらない)
+      if(bcOut.turn!=null && action!==0) rot*=bcOut.turn;
+      else if(bcOut.speed!=null)
         rot*=WALK_CFG.turnRate + (WALK_CFG.pivotRate-WALK_CFG.turnRate)*(1-bcOut.speed);
     }else{
       action=selectAction(a);                              // 学習方策
@@ -14934,7 +14964,7 @@ async function stepAll(){
           else if(MAP[r][c]===ROAD) CITY.roadUse[r*GRID+c]++;   // 道の通行量 (廃道判定に使う)
         }
         addTrail(scene,a);
-      }else a.viols++;
+      }else{ a.viols++; if(WALK_EVAL && bcOut) walkEvalViol(a, pth, rot); }
     }
     // 訪問メモリ (aux の visited セクタ率が参照。学習側と同じく毎tick現在セルを記録)
     if(a.visMem) a.visMem.set(Math.floor(a.x)+','+Math.floor(a.y), stepCount);
