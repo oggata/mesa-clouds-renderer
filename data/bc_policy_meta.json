@@ -1,0 +1,71 @@
+{
+ "model_type": "bc_walk_policy",
+ "schema": 1,
+ "actions": [
+  "forward",
+  "turn_left",
+  "turn_right"
+ ],
+ "motion": "turn_while_walking",
+ "render": {
+  "w": 64,
+  "h": 64,
+  "fov_deg": 60,
+  "floor_cast": true,
+  "agents": true,
+  "ray_max": 8,
+  "sky_rgb": [
+   6,
+   12,
+   20
+  ],
+  "floor_rgb": [
+   26,
+   40,
+   32
+  ]
+ },
+ "aux_spec": {
+  "aux_dim": 16,
+  "visit_radius": 5,
+  "visit_window_ticks": 2000,
+  "social_range": 8,
+  "social_fov_deg": 120,
+  "social_los_samples": 16,
+  "obst_ray_max": 3,
+  "obst_step": 0.25,
+  "obst_off_deg": 20,
+  "obst_blocks_buildings": false
+ },
+ "aux_layout": {
+  "compass": 3,
+  "visited": 4,
+  "social": 2,
+  "obstacle": 3,
+  "walk": 4
+ },
+ "rot_per_tick": 0.04363323129985824,
+ "expert": "naturalWalk",
+ "world": "ALIGNED",
+ "stop_threshold": 0.5,
+ "stop_speed": 0.05,
+ "trained_on": {
+  "n": 15307,
+  "dagger": 8000,
+  "runs": [
+   "d1s1234",
+   "d1s4242",
+   "d1s7",
+   "d1s99",
+   "s1234",
+   "s4242",
+   "s7",
+   "s99"
+  ],
+  "val_acc": 0.8136565024758926,
+  "speed_mae": 0.13223545253276825,
+  "stop_recall": 0.8581504702194357,
+  "stop_precision": 0.8295454545454546
+ },
+ "trained_at": "2026-10-30T21:38:17"
+}
