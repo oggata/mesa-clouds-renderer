@@ -13814,11 +13814,27 @@ function stepNavigate(a){
   // 学習方策のときは観測(compass)を学習時と変えないため切り詰めない。
   // ★ bc は**切り詰める側**。お手本 (pursuit) を記録したときの compass がこの
   //   切り詰めた点を指しているので、ここで変えると学習時と観測がズレる。
+  //   ★ 見通しは**歩道へずらした実際の点**に対して、歩くときと同じ細かさで確かめる。
+  //     セル中心どうしを 0.25 セル刻みで見ていた頃は角の切り欠きを見逃し、先読み点への
+  //     直線が建物の角を横切っていた。住民は壁際で「通れる向き」を探して左右にぶれ、
+  //     足を止めて向き直ってばかりいた (実測: 向き直りの大半が先読み点への直線が壁)。
+  //   ★ 目的地の建物そのものは狙わない (玄関 = 1 つ手前の点を狙う)。建物セルは通れないので、
+  //     中心への直線は角に当たって向き直りを繰り返す (実測: 向き直りの 30% が最終区間)。
+  //     到着は「玄関のセルに入ったか」(MW.hasArrived) なので、玄関を狙えば足りる。
+  //   ★ 見通せる点が無ければ、いま向かっている点 (pathIdx) まで寄せる。経路は 4 近傍なので、
+  //     隣のセルの点への直線は 2 セルの長方形の中に収まり、必ず通れる。
   if(MOVE_MODE==='pursuit' || MOVE_MODE==='bc' || !hasUsablePolicy(a)){
-    while(ti > a.pathIdx+1 && !lineOfSight(a.x, a.y, a.path[ti][0]+0.5, a.path[ti][1]+0.5)) ti--;
+    const L=a.path.length, last=a.path[L-1];
+    if(L>=2 && ti===L-1 && MAP[last[0]][last[1]]===BUILDING && ti>a.pathIdx) ti--;
+    for(;;){
+      a.gx=a.path[ti][0]+0.5; a.gy=a.path[ti][1]+0.5;
+      sidewalkCarrot(a, ti);
+      if(ti<=a.pathIdx || lineOfSight(a.x, a.y, a.gx, a.gy, 12)) break;
+      ti--;
+    }
+  }else{
+    a.gx=a.path[ti][0]+0.5; a.gy=a.path[ti][1]+0.5;
   }
-  const [tr,tc]=a.path[ti];
-  a.gx=tr+0.5; a.gy=tc+0.5;
   // navigate 中は全区間で z(目的タイプ one-hot) を立てる。
   // 学習側の「z-set = 目標追従レジーム(探索報酬を止め接近報酬を優先)」に一致させ、
   // compass の先読み点を確実に追わせる。道中で z=0 に落とすと徘徊レジームに戻り目的地へ向かわない。
@@ -13851,9 +13867,9 @@ function stepNavigate(a){
 
 // (x0,y0)-(x1,y1) の間が通行可能セルだけで繋がっているか。終点セル自体は建物でもよい
 // (玄関に着く経路の最終点が建物セルのため)。
-function lineOfSight(x0, y0, x1, y1){
+function lineOfSight(x0, y0, x1, y1, perCell){
   const er=Math.floor(x1), ec=Math.floor(y1);
-  const n=Math.ceil(Math.hypot(x1-x0, y1-y0)*4);
+  const n=Math.ceil(Math.hypot(x1-x0, y1-y0)*(perCell||4));   // 1 セルあたりの標本数
   for(let i=1;i<=n;i++){
     const r=Math.floor(x0+(x1-x0)*i/n), c=Math.floor(y0+(y1-y0)*i/n);
     if(r<0||r>=GRID||c<0||c>=GRID) return false;
@@ -14182,7 +14198,13 @@ function addTrail(S,agent){
 //     (sidewalk_bonus x WALK_PREF) を入れてある。そちらが効くようになれば
 //     この補正は無くても歩道を歩くようになるので、WALK_SIDEWALK=0 で切れる。
 const WALK_SIDEWALK = process.env.WALK_SIDEWALK !== '0';
-const SIDEWALK_PULL = envNum('SIDEWALK_PULL', 0.25);   // 1 tick で詰める割合
+// 1 tick で詰める割合。★ 0.25 では舵 (車道の中心を狙っていた先読み点) に負けて、道路上に居る
+//   時間の約 3 割が車道だった。先読み点を歩道に置いたうえで 0.6 にすると 9 割が歩道になる
+//   (1日・100人で 0.12→59% / 0.25→67% / 0.5→85% / 0.8→92%。到着率は変わらず 0.90)。
+const SIDEWALK_PULL = envNum('SIDEWALK_PULL', 0.6);
+// 1 tick に横へずらす量の上限 (セル)。ほぼ一歩 (歩幅 約0.16)。反対側の歩道へ移るとき、
+// 強い寄せで一瞬で横滑りして見えないように (0.08 だと寄せ切れず歩道 76%、0.15 で 84%)。
+const SIDEWALK_PULL_MAX = envNum('SIDEWALK_PULL_MAX', 0.15);
 
 function pullToSidewalk(a){
   if(!WALK_SIDEWALK || !CITY || !CITY.roadClass) return;
@@ -14195,15 +14217,51 @@ function pullToSidewalk(a){
   const fu=a.y-c, fv=a.x-r;                       // fu=列方向 fv=行方向
   if(RD.groundKind(ROAD, cls, mask, fu, fv, MW)!==RD.GROUND.ROADWAY) return;
   const off=RD.sidewalkOffset(cls);
+  // どちらの歩道へ寄せるか。先読み点 (sidewalkCarrot が歩道へずらした点) がある側を優先する。
+  //   ★ 「近いほうの歩道」だけで決めると、反対側の歩道へ渡ろうとしている人が道の中央を
+  //     越えるまで元の側へ引き戻され、舵と綱引きになって車道の中ほどを歩き続ける。
+  //   先読み点が道の中心線の上 (ずらしていない) なら従来どおり近いほう。
+  const side=(f, g, base)=>{ const d=g-(base+0.5); return Math.abs(d)>0.1 ? (d<0) : (f<0.5); };
   if(mask & 5){                                   // 南北の道 → 列方向へ寄せる
-    const t=(fu<0.5 ? 0.5-off : 0.5+off);
-    a.y+=((c+t)-a.y)*SIDEWALK_PULL;
+    const t=(side(fu, a.gy, c) ? 0.5-off : 0.5+off);
+    a.y+=Math.max(-SIDEWALK_PULL_MAX, Math.min(SIDEWALK_PULL_MAX, ((c+t)-a.y)*SIDEWALK_PULL));
   }else if(mask & 10){                            // 東西の道 → 行方向へ寄せる
-    const t=(fv<0.5 ? 0.5-off : 0.5+off);
-    a.x+=((r+t)-a.x)*SIDEWALK_PULL;
+    const t=(side(fv, a.gx, r) ? 0.5-off : 0.5+off);
+    a.x+=Math.max(-SIDEWALK_PULL_MAX, Math.min(SIDEWALK_PULL_MAX, ((r+t)-a.x)*SIDEWALK_PULL));
   }
   a.x=Math.max(0.01, Math.min(GRID-0.01, a.x));
   a.y=Math.max(0.01, Math.min(GRID-0.01, a.y));
+}
+
+// 経路の先読み点を**歩道帯の上**に置く。
+//   ★ 以前は道路セルの中心 = 車道の真ん中を狙わせ、pullToSidewalk が座標だけを毎tick
+//     横へ引き戻していた。舵と補正の綱引きになり、車道の中央寄りを斜めに歩いたり、
+//     補正の効かない交差点を真ん中で突っ切ったりしていた。狙いそのものを歩道に置けば
+//     舵が最初から歩道を向くので、補正は小さな誤差を詰めるだけになる。
+//   ★ 側は「進行方向の左」(walk.js の keepSide と同じ側)。向かいから来る人は反対側の
+//     歩道を歩くので、自然に流れが分かれる。
+//   ★ 角では入る向きと出る向きの両方の左へずらす。左折なら内側の角、右折なら外側の角を
+//     回るので、歩道を伝って曲がる形になる。交差点の中も同じ規則で、歩道の延長
+//     (横断歩道のある位置) を渡る。
+//   ★ 最終点 (目的地の建物) と歩行者専用路 (全面が歩道) と道路以外はずらさない。
+//   MOVE_MODE=bc はこの点を compass として見るので、学習データもこの規則で撮ること。
+const WALK_SIDEWALK_GOAL = process.env.WALK_SIDEWALK_GOAL !== '0';
+function sidewalkCarrot(a, ti){
+  if(!WALK_SIDEWALK || !WALK_SIDEWALK_GOAL || !CITY || !CITY.roadClass) return;
+  const p=a.path;
+  if(ti>=p.length-1) return;
+  const [r,c]=p[ti];
+  if(MAP[r][c]!==ROAD) return;
+  const cls=CITY.roadClass[r*GRID+c];
+  if(cls===RD.PATH) return;
+  const nx=p[ti+1], pv=ti>0 ? p[ti-1] : null;
+  const dxo=nx[0]-r, dyo=nx[1]-c;
+  const dxi=pv ? r-pv[0] : dxo, dyi=pv ? c-pv[1] : dyo;
+  // 進行方向 (dx,dy) の左は (dy,-dx) (th を減らす側 = walk.js の keepSide=-1)
+  const ks=-Math.sign(WALK_CFG.keepSide||-1);
+  const sx=Math.sign(ks*(dyi+dyo)), sy=Math.sign(-ks*(dxi+dxo));
+  const off=RD.sidewalkOffset(cls);
+  a.gx+=sx*off; a.gy+=sy*off;
 }
 
 function passableToward(x, y, th, move){
@@ -14262,7 +14320,9 @@ const WALK_CFG = Object.assign({}, WALK.DEFAULTS, {
   keepSide:  envNum('WALK_KEEP_SIDE', WALK.DEFAULTS.keepSide),
   keepGain:  envNum('WALK_KEEP_GAIN', WALK.DEFAULTS.keepGain),
   slowMin:   envNum('WALK_SLOW_MIN',  WALK.DEFAULTS.slowMin),
-  turnSlow:  envNum('WALK_TURN_SLOW', WALK.DEFAULTS.turnSlow),
+  turnFree:  envNum('WALK_TURN_FREE', WALK.DEFAULTS.turnFree),
+  pivotRate: envNum('WALK_PIVOT_RATE', WALK.DEFAULTS.pivotRate),
+  searchMax: envNum('WALK_SEARCH_MAX', WALK.DEFAULTS.searchMax),
   carTtc:    envNum('WALK_CAR_TTC',   WALK.DEFAULTS.carTtc),
   turnRate:  envNum('WALK_TURN_RATE', WALK.DEFAULTS.turnRate),
 });
@@ -14331,6 +14391,7 @@ function naturalWalk(a, move, rot){
   a.th=(r.th+Math.PI*2)%(Math.PI*2);
   a.walkMul=r.speed;
   a.walkWait=r.wait;
+  a.walkPivot=!!r.pivot;             // その場で向き直っている (stepAll が詰まりに数えない)
   // 方策にも同じ信号を渡すため取っておく (buildAux が読む)
   a.crowdL=r.crowdL; a.crowdR=r.crowdR; a.carTtc=r.ttc; a.walkWhy=r.why;
   a.walkTick=stepCount;              // この tick は作り直さなくてよい印
@@ -14457,6 +14518,10 @@ function bcInitRecorder(){
           // 学習した方策を同じ歩幅で動かすための値。stepAll の pursuit 刻みと同じ
           rot_per_tick:((personaMeta[PERSONA_DEFS[0].id]||{}).rotPerDecision||ROT_PER_DECISION_DEF)/PURSUIT_SUB,
           pursuit_sub:PURSUIT_SUB, every:BC_EVERY, expert:WALK_NATURAL?'naturalWalk':'pursueAction',
+          // お手本の歩き方の設定。bc で動かすときの回頭の速さ (stepAll) もこれを使う
+          walk_cfg:{turnRate:WALK_CFG.turnRate, pivotRate:WALK_CFG.pivotRate, turnFree:WALK_CFG.turnFree,
+                    keepGain:WALK_CFG.keepGain, searchMax:WALK_CFG.searchMax},
+          sidewalk_goal:WALK_SIDEWALK_GOAL, sidewalk_pull:SIDEWALK_PULL,
           world:WORLD.solidBuildings?'ALIGNED':'LEGACY'}});
   // 早送りの最後は process.exit なので、書きかけの shard はここで必ず書く
   process.on('exit', ()=>{ try{ _bcRec.flush(); }catch(e){ console.error('[BC] flush:', e.message); } });
@@ -14568,7 +14633,8 @@ const WALK_EVAL = process.env.WALK_EVAL === '1';
 const WALK_EVAL_R   = envNum('WALK_EVAL_R', 0.3);     // 人どうしがこれより近い = 接触
 const WALK_EVAL_CAR = envNum('WALK_EVAL_CAR', 0.5);   // 車の中心からこれ以内 = 接触
 const _wev={ticks:0, walking:0, stalled:0, dist:0, started:0, arrived:0, tripT:[],
-            replans:0, unstick:0, sampWalk:0, personContacts:0, carContacts:0, viols0:null};
+            replans:0, unstick:0, sampWalk:0, personContacts:0, carContacts:0, viols0:null,
+            onRoad:0, sidewalk:0, crosswalk:0, roadway:0, roadwayXing:0, pivot:0};
 const _wevNear=[];
 function walkEvalTick(){
   _wev.ticks++;
@@ -14579,7 +14645,22 @@ function walkEvalTick(){
        || (ptActive(a) && !a.pastime.walk)){ a._evx=null; continue; }
     _wev.walking++;
     if(a.stall>=UNSTICK_STALL) _wev.stalled++;
-    if(a._evx!=null) _wev.dist+=Math.hypot(a.x-a._evx, a.y-a._evy);
+    if(a.walkPivot) _wev.pivot++;
+    const stepD = a._evx!=null ? Math.hypot(a.x-a._evx, a.y-a._evy) : 0;   // この tick に歩いた距離
+    // 道路の上で、歩道 / 横断歩道 / 車道 のどこを歩いているか (歩行者専用路は全面が歩道なので数えない)。
+    //   ★ **歩いた距離で数える。** tick の数で数えると、壁際 (= 歩道の上) で立ち往生している人が
+    //     歩道の割合を水増しする (直す前の pursuit は tick で 81% 歩道、距離では 6 割台だった)。
+    const wr=Math.floor(a.x), wc=Math.floor(a.y);
+    if(CITY && CITY.roadClass && wr>=0 && wc>=0 && wr<GRID && wc<GRID && MAP[wr][wc]===ROAD
+       && CITY.roadClass[wr*GRID+wc]!==RD.PATH){
+      const mask=RD.roadMask(MAP,wr,wc,ROAD);
+      const g=RD.groundKind(ROAD, CITY.roadClass[wr*GRID+wc], mask, a.y-wc, a.x-wr, MW);
+      _wev.onRoad+=stepD;
+      if(g===RD.GROUND.SIDEWALK) _wev.sidewalk+=stepD;
+      else if(g===RD.GROUND.CROSSWALK) _wev.crosswalk+=stepD;
+      else { _wev.roadway+=stepD; if(RD.maskDegree(mask)>=3) _wev.roadwayXing+=stepD; }
+    }
+    _wev.dist+=stepD;
     a._evx=a.x; a._evy=a.y;
     // 新しい行き先 = 1 回の移動の始まり
     const key=a.navDest ? a.navDest[0]+','+a.navDest[1] : null;
@@ -14606,6 +14687,12 @@ function walkEvalReport(){
     arriveRate:+(_wev.arrived/Math.max(1,_wev.started)).toFixed(3),
     tripMean:t.length?+(t.reduce((s,v)=>s+v,0)/t.length).toFixed(1):null, tripP50:q(0.5), tripP90:q(0.9),
     stallPct:+(_wev.stalled/Math.max(1,_wev.walking)*100).toFixed(2),
+    pivotPct:+(_wev.pivot/Math.max(1,_wev.walking)*100).toFixed(2),     // 足を止めて向き直っている
+    // 道路 (歩行者専用を除く) の上を歩いた距離のうち、どこを歩いたか
+    sidewalkPct:+(_wev.sidewalk/Math.max(1,_wev.onRoad)*100).toFixed(1),
+    crosswalkPct:+(_wev.crosswalk/Math.max(1,_wev.onRoad)*100).toFixed(1),
+    roadwayPct:+(_wev.roadway/Math.max(1,_wev.onRoad)*100).toFixed(1),
+    roadwayXingPct:+(_wev.roadwayXing/Math.max(1,_wev.onRoad)*100).toFixed(1),
     speed:+(_wev.dist/Math.max(1,_wev.walking)).toFixed(4),            // セル/tick (歩いている人の平均)
     replans:_wev.replans, unstick:_wev.unstick, viols:viols-(_wev.viols0||0),
     // 接触は「100 人・1 回の見回りあたり」。人数や長さの違う run と並べられるように
@@ -14675,7 +14762,7 @@ async function stepAll(){
     // 娯楽の最中は歩かない (散歩など walk:true のものは歩かせたままにする)。
     // stall を 0 に保つのは立ち話と同じ理由 — 追跡カメラに見捨てられないため。
     if(ptActive(a) && !a.pastime.walk){ a.stall=0; continue; }
-    const px=a.x,py=a.y;
+    const px=a.x,py=a.y,pth=a.th;
     const meta=personaMeta[a.def.id];
     let action;
     // 1意思決定あたりの変位を INFER_EVERY で割って毎tick量にする。これで INFER_EVERY をいくつにしても
@@ -14694,6 +14781,7 @@ async function stepAll(){
     }
     a.walkMul=1;
     a.walkWait=false;
+    a.walkPivot=false;
     const gait=(usePursuit || bcOut) ? walkPaceNow(a) : 1;
     if(usePursuit){
       action = WALK_NATURAL ? naturalWalk(a, move*gait, rot) // 人をよけ、車を待ち、曲がりながら歩く
@@ -14708,6 +14796,11 @@ async function stepAll(){
         a.walkWait=bcOut.speed<BC_STOP && bcOut.carTtc<1;
       }
       a.walkWhy = action!==0 ? 'turn' : a.walkWait ? 'car' : 'go';   // /walkstat が読む
+      // 向き直りの速さもお手本 (walk.js step) と同じ規則にする: 足が遅いほど速く向き直る。
+      //   お手本は速度 = 向きのずれから決まる align で、回頭は rot×(turnRate〜pivotRate)。
+      //   回頭を rot 固定にすると、止まって向き直る場面 (歩行 tick の 2〜3 割) が 4 倍遅くなる。
+      if(bcOut.speed!=null)
+        rot*=WALK_CFG.turnRate + (WALK_CFG.pivotRate-WALK_CFG.turnRate)*(1-bcOut.speed);
     }else{
       action=selectAction(a);                              // 学習方策
       if(a.stall>=UNSTICK_STALL){                          // 詰まり救出 (policyモードのみ)
@@ -14767,8 +14860,11 @@ async function stepAll(){
     // 1周ぶん回っても抜けられないときだけ本当の詰まりとして数える。
     if(a.walkWait){ a.stall=0; a.spin=0; }        // 縁石で車を待っている = 詰まりではない
     else if(moved){ a.stall=0; a.spin=0; }
-    else if(action!==0){
-      a.spin=(a.spin||0)+1;
+    // 自然歩行の向き直り (walkPivot) は回頭と同じ扱い。足を止めて向きを変えているだけなので、
+    // 1周ぶん回っても抜けられないときだけ詰まりに数える。向き直りは 1tick に rot の数倍
+    // 回るので、回数ではなく**実際に回った角度** (rot 単位) で数える。
+    else if(action!==0 || a.walkPivot){
+      a.spin=(a.spin||0)+Math.abs(Math.atan2(Math.sin(a.th-pth), Math.cos(a.th-pth)))/rot;
       if(a.spin*rot > Math.PI*2) a.stall=Math.min(a.stall+1,10);
     }
     else { a.stall=Math.min(a.stall+1,10); a.spin=0; }
@@ -18868,7 +18964,7 @@ tick(); setInterval(tick, ${ms});
       //   ★ 従来には「その場で回頭」があるので、blocked だけを比べると
       //     従来を実際より良く見せてしまう。止まっている人の割合で比べること。
       stuckPct:(()=>{let n=0;for(const a of out)
-        if(a.walkWhy==='blocked'||a.walkWhy==='turn'||a.walkWhy==='car') n++;
+        if(a.walkWhy==='blocked'||a.walkWhy==='turn'||a.walkWhy==='car'||a.walkWhy==='pivot') n++;
         return +(n/Math.max(1,out.length)*100).toFixed(1);})(),
       threshold:R}));
     return;

@@ -31,7 +31,12 @@ const DEFAULTS = Object.freeze({
   sepFov:      2.2,   // 前方この角度(rad)の中だけ強く気にする。人は背後を気にしない
   sepGain:     3.00,  // よける強さ。**重なりを減らすのはここ**であって減速ではない
   keepSide:   -1,     // 全員がどちらに寄るか (-1=左 / +1=右)。揃えると流れができる
-  keepGain:    0.35,  // 寄り癖の強さ
+  // 寄り癖の強さ (常に keepSide 側へ向きを振る量)。★ 0 にした: 歩道のどちら側を歩くかは
+  //   server.js の sidewalkCarrot が先読み点で決めるようになったので要らない。残しておくと
+  //   左の歩道を歩く人の向きが常に建物の壁へ振られ、一歩先が壁になって足が止まる
+  //   (0.35→0: 向き直り 29%→23%、到着までの時間 125→109tick)。すれ違うときの譲り合い
+  //   (yieldBias の give の項) は keepSide の側でそのまま効く。
+  keepGain:    0,
   // ── 速度 ──
   // ★ 減速は**ほとんど掛けない**。
   //   人が密な街で減速させると、その場に留まる時間が伸びて**かえって重なりが増える**。
@@ -39,8 +44,7 @@ const DEFAULTS = Object.freeze({
   //   来店数も 253→159件 に落ちた。よけるのは「速度」ではなく「向き」の仕事。
   slowRange:   0.45,  // 前方この距離に人が居ると緩める
   slowMin:     0.80,  // いちばん詰まったときでもこれくらいは出す
-  turnSlow:    0.15,  // 大きく曲がるときの減速
-  turnFree:    1.0,   // これ(rad)までの曲がりでは減速しない。約57度
+  turnFree:    1.0,   // これ(rad)までの曲がりでは減速しない。約57度。90度で足が止まる (step の align)
   slowAhead:   4,     // 前方の錐にこの人数が入ったら緩める
   // ── 車 ──
   carLook:     4.5,   // 何セル先の車まで見るか
@@ -48,8 +52,16 @@ const DEFAULTS = Object.freeze({
   carClear:    1.2,   // 車のこの距離内には踏み込まない
   // ── 向きの寄せ方 ──
   maxDev:      1.05,  // 経路方向からどれだけ横にずれてよいか (rad)。約60度
-  searchSteps: 14,    // 通れる向きを探す段数 (rot の何倍まで振るか)
+  // 通れる向きを探す範囲と刻み (rad)。**rot の段数で決めない。**
+  //   ★ 以前は searchSteps:14 (rot の 14 倍) だった。rot が 5°/tick の頃は ±70° 見ていたが、
+  //     persona_multi (rot_decision 20° ÷ PURSUIT_SUB 8 = 2.5°/tick) で ±35° に縮み、
+  //     壁際で「通れる向きが無い」が歩行 tick の 30% を占めていた (実測、1日・100人)。
+  searchMax:   2.9,   // 約 165°。真後ろ以外は全部見る
+  searchStep:  0.13,  // 約 7.5°
   turnRate:    1.0,   // 1tick に向きを寄せる割合 (rot に対する倍率)
+  // 止まっているときの向き直りの速さ (rot に対する倍率)。歩きながらは turnRate、
+  // 足が止まるほど pivotRate に近づく。人は立ち止まればその場でさっと向きを変えられる。
+  pivotRate:   4.0,
   goalGain:    1.0,   // 経路方向の重み
 });
 
@@ -139,6 +151,7 @@ function carCheck(cfg, a, cars, stepAhead){
  *     th     … 次の向き (呼ぶ側がそのまま a.th に入れる)
  *     speed  … move に掛ける倍率 (0 なら足を止める)
  *     wait   … 縁石で待っている
+ *     pivot  … 足を止めてその場で向き直っている (呼ぶ側は詰まりに数えない)
  */
 function step(cfg, a, ctx){
   const near=ctx.near||[], move=ctx.move, rot=ctx.rot;
@@ -160,22 +173,26 @@ function step(cfg, a, ctx){
   if(Math.abs(dev)>cfg.maxDev) want=gb+Math.sign(dev)*cfg.maxDev;
 
   // 4) 前方が塞がっていたら、通れる向きの中でいちばん want に近いものへ
+  //    近い順に左右交互に見て、最初に通れた向きを採る (同じ角度なら経路側を先に)。
   if(!ctx.passable(a.x, a.y, want, move)){
-    let bestTh=null, bestErr=Infinity;
-    // 探索は広く取る。狭いと壁際で「どこにも行けない」が頻発する
-    for(let k=1;k<=cfg.searchSteps;k++) for(const sgn of [-1,1]){
-      const th2=want+sgn*k*rot;
-      if(!ctx.passable(a.x, a.y, th2, move)) continue;
-      const err=Math.abs(wrap(want-th2));
-      if(err<bestErr){ bestErr=err; bestTh=th2; }
+    let bestTh=null;
+    const side=(wrap(gb-want)>=0) ? 1 : -1;
+    for(let d=cfg.searchStep; d<=cfg.searchMax+1e-9 && bestTh===null; d+=cfg.searchStep){
+      for(const sgn of [side,-side]){
+        const th2=want+sgn*d;
+        if(ctx.passable(a.x, a.y, th2, move)){ bestTh=th2; break; }
+      }
     }
     if(bestTh===null){
       // よけを諦めて**経路方向そのもの**で通れるなら、そちらを使う。
       //   よけは「余裕があるときの上乗せ」であって、通行を妨げてはいけない。
       if(ctx.passable(a.x, a.y, gb, move)) bestTh=gb;
       else {
-        // 本当に全方位ふさがり。決定論で回頭 (毎tick揺れないように)
-        return {th:a.th + ((a.aid.charCodeAt(0)&1)?-rot:rot), speed:0, why:'blocked',
+        // 本当に全方位ふさがり (真後ろしか空いていない)。経路の側へその場で向き直る。
+        //   ★ 以前は aid の文字コードの偶奇で左右を決めていた。それは観測 (画像・compass) から
+        //     当てられないので、模倣学習のラベルとして混ぜると左右の境目がぼやけるだけだった。
+        const dg=wrap(gb-a.th), sg=Math.abs(dg)>1e-3 ? Math.sign(dg) : ((a.aid.charCodeAt(0)&1)?-1:1);
+        return {th:a.th + sg*rot*cfg.pivotRate, speed:0, why:'blocked', pivot:true,
                 wait:false, ttc:1, crowdL:0, crowdR:0};
       }
     }
@@ -194,25 +211,48 @@ function step(cfg, a, ctx){
 
   // 6) 向きを want へ**少しずつ**寄せる。ここが「曲がりながら歩く」の正体。
   //    一気に向けると、その場で回ってから歩く従来の動きに戻ってしまう。
+  //    ★ ただし**ずれが大きいほど足を緩め、緩めたぶん速く向き直る**。
+  //      rot=2.5°/tick のまま全速で曲がると、曲がる半径 (約 3.6 セル) が先読み点までの
+  //      距離 (約 2 セル) より大きく、先読み点の周りを回り続ける。加えて向きが
+  //      want に追いつく前に壁へ踏み出し、進めないまま足踏みする (実測: 歩行 tick の 34% が
+  //      「want は通れるのに今の向きは壁」、そのときの経路方向とのずれは平均 63°)。
+  //      align: ずれ turnFree (57°) までは 1、90° で 0。真横より後ろを向いていたら立ち止まって向き直る。
   const dth=wrap(want-a.th);
-  const step=Math.min(Math.abs(dth), rot*cfg.turnRate)*Math.sign(dth);
-  const th=a.th+step;
+  const align=Math.max(0, Math.min(1, Math.cos(Math.abs(dth))/Math.cos(cfg.turnFree)));
+  const rate=rot*(cfg.turnRate + (cfg.pivotRate-cfg.turnRate)*(1-align));
+  let th=a.th+Math.min(Math.abs(dth), rate)*Math.sign(dth);
+  // 向き直った先がまだ壁なら、その tick は足を止めて向き直りだけにする (pivot)。
+  //   ここで止めないと呼ぶ側の通行判定で弾かれ、「歩こうとして進めなかった」= 詰まりに数えられる。
+  let pivot = align<=0;
+  if(!pivot && !ctx.passable(a.x, a.y, th, move)){
+    // 壁沿いに少し余分に曲がれば進めるなら、止まらずに曲がって歩き続ける。
+    //   ★ 歩道は建物のすぐ脇なので、数度建物側を向いただけで一歩先が壁になる。
+    //     ここで止めていた頃は向き直りが歩行 tick の 47% を占め、その 4 割は経路方向との
+    //     ずれが 45° 未満 = ほぼまっすぐ歩いているところだった (実測)。
+    const sg=Math.sign(dth)||1, lim=rot*cfg.pivotRate;
+    let ok=null;
+    for(let t=rot*0.5; t<=lim+1e-9; t+=rot*0.5){
+      const h=a.th+sg*t;
+      if(ctx.passable(a.x, a.y, h, move)){ ok=h; break; }
+    }
+    if(ok!==null) th=ok;
+    else { pivot=true; th=a.th+Math.min(Math.abs(dth), lim)*sg; }
+  }
 
   // 7) 速度。前が詰まっているほど、大きく曲がるほど緩める。
   //    ★ ここは**街の速さそのもの**を決める。常時わずかに減速するだけでも、
   //      平均速度が 0.6 倍になって来店数が落ち、店の売上まで変わる。
   //      「たまに緩める」であって「いつも徐行」にはしないこと。
-  let speed=1;
+  let speed=pivot ? 0 : align;
   if(sep.near<cfg.slowRange) speed=Math.min(speed, cfg.slowMin+(1-cfg.slowMin)*(sep.near/cfg.slowRange));
   if(sep.ahead>=cfg.slowAhead) speed=Math.min(speed, 0.85);
-  // 曲がりの減速は「大きく曲がるとき」だけ。毎tickの微小な向き調整では緩めない
-  const sharp=Math.max(0, Math.abs(dth)-cfg.turnFree)/Math.max(1e-6, Math.PI-cfg.turnFree);
-  speed *= 1 - cfg.turnSlow*Math.min(1, sharp);
+  // 曲がりの減速は「大きく曲がるとき」だけ (上の align)。毎tickの微小な向き調整では緩めない。
+  //   ★ 以前の turnSlow (最大 15% 減) は弱すぎて周回を止められなかったので align に置き換えた。
   if(wait) speed=0;
 
   const cw = crowd(cfg, a, near);
-  return {th, speed:Math.max(0,Math.min(1,speed)), wait, ttc,
-          why: wait?'car':(speed<0.95?'slow':'go'),
+  return {th, speed:Math.max(0,Math.min(1,speed)), wait, ttc, pivot:pivot&&!wait,
+          why: wait?'car':pivot?'pivot':(speed<0.95?'slow':'go'),
           crowdL:cw.left, crowdR:cw.right};
 }
 
