@@ -14464,6 +14464,15 @@ const BC_SHARD  = Math.max(50, Math.round(envNum('BC_SHARD', 1000)));  // 1 フ�
 const BC_DIR    = process.env.BC_DIR ? path.resolve(process.env.BC_DIR) : path.join(__dirname, 'data', 'bc');
 const BC_IMG    = Math.max(16, Math.round(envNum('BC_IMG', 64)));      // 目線画像の一辺
 const BC_STOP   = envNum('BC_STOP', 0.05);    // 速度頭がこれ未満なら「止まっている」とみなす
+// 止まって向き直っている間は、前の tick と同じ向きへ回り続ける。反対側の logit がこれ以上大きいときだけ切り替える。
+//   ★ 真似た住民は tick ごとに左右を独立に決めるので、壁の正面のような左右がほぼ五分の場面で
+//     左右に揺れて抜けられない (向き直りの 62% が前 tick と逆向き。お手本は経路の側へ一貫して回り 22%)。
+//     お手本も回り始めた向きを (経路の側が変わらない限り) 続けるので、それに合わせる。0 で持続しない
+//   既定は「止まっている間は切り替えない」(∞)。歩き出せば記憶は消えるので、次に止まったときはまた選び直す。
+//   実測 (1日・100人・車なし、seed 4242 / 7。お手本の立ち往生 1.4 / 1.5%):
+//     0 → 立ち往生 5.9 / 5.5%  救出 233 / 210   2 → 2.1 / 2.8%  67 / 97
+//     4 → 1.4 / 1.6%  42 / 45                    ∞ → 0.9 / 0.9%  19 / 37 (引き直しも最少、到着率も同等以上)
+const BC_PIVOT_KEEP = envNum('BC_PIVOT_KEEP', Infinity);
 // 起動直後は撮らない。湧いた直後の住民は向きがでたらめで、全員がその場で回頭する
 // (実測: 最初の 24tick は 前進0.3% / 右77%)。この偏りを数千件の中に混ぜないため。
 const BC_START  = Math.max(0, Math.round(envNum('BC_START', 200)));
@@ -14667,10 +14676,17 @@ async function bcPrefetch(){
       // argmax。sampleLogits と違って乱数を引かないので、同じ種の pursuit と並べたときに
       // 歩き方以外の乱数 (欲求・社交・事件) の流れが揃う (tools/bc-eval.js の前提)
       const l0=lg[n*3], l1=lg[n*3+1], l2=lg[n*3+2];
-      const act = (l0>=l1 && l0>=l2) ? 0 : (l1>=l2 ? 1 : 2);
+      let act = (l0>=l1 && l0>=l2) ? 0 : (l1>=l2 ? 1 : 2);
       let speed = sp ? Math.max(0, Math.min(1, sp[n])) : null;
       if(st && st[n]>=bcStopThr) speed=0;                // 止まって向き直る (速度 0 → 回頭は rot×pivotRate)
-      _bcActs.set(batch[n][0], {act, speed, carTtc:batch[n][1].aux[14]});
+      const a=batch[n][0], carTtc=batch[n][1].aux[14];
+      // 直前の tick も止まって向き直っていたら、その向きを続ける (BC_PIVOT_KEEP)。
+      //   車を待って止まっている (car_ttc<1) ときは向きを変えないのが正しいので触らない
+      if(BC_PIVOT_KEEP>0 && speed===0 && carTtc>=1 && a._bcPd && a._bcPdT===stepCount-1){
+        const keep=a._bcPd<0 ? 1 : 2, other=3-keep;
+        if(act!==keep && !(act===other && lg[n*3+other]-lg[n*3+keep]>=BC_PIVOT_KEEP)) act=keep;
+      }
+      _bcActs.set(a, {act, speed, carTtc});
     }
   }catch(e){
     if(!_bcErrLogged){ console.warn('[BC] 推論失敗 → pursuit へ戻します:', e.message); _bcErrLogged=true; }
@@ -14867,6 +14883,8 @@ async function stepAll(){
       }
       // 止まって向きを変えている = お手本の向き直り (pivot) と同じ。詰まりの数え方は回頭と同じなので変わらない
       a.walkPivot = action!==0 && bcOut.speed!=null && bcOut.speed<BC_STOP;
+      a._bcPd = a.walkPivot ? (action===1 ? -1 : 1) : 0;   // 次の tick の向き直りの持続 (bcPrefetch) が読む
+      a._bcPdT = stepCount;
       a.walkWhy = a.walkPivot ? 'pivot' : action!==0 ? 'turn' : a.walkWait ? 'car' : 'go';   // /walkstat が読む
       // 向き直りの速さもお手本 (walk.js step) と同じ規則にする: 足が遅いほど速く向き直る。
       //   お手本は速度 = 向きのずれから決まる align で、回頭は rot×(turnRate〜pivotRate)。
