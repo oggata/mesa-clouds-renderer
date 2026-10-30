@@ -70,6 +70,7 @@ function run(tag, extra, port){
     ['  中央 / 90%',            e=>`${e.tripP50} / ${e.tripP90}`],
     ['立ち往生 (stall>=3) %',   e=>e.stallPct],
     ['その場で向き直り %',      e=>e.pivotPct],
+    ['  うち左右に揺れた %',    e=>e.pivotFlipPct],
     ['道路上: 歩道 %',          e=>e.sidewalkPct],
     ['  横断歩道 %',            e=>e.crosswalkPct],
     ['  車道 % (うち交差点)',   e=>`${e.roadwayPct} (${e.roadwayXingPct})`],

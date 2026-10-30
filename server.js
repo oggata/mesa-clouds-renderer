@@ -14587,6 +14587,7 @@ function bcRecordStep(a, ob, lab, rot){
 // ── 推論 ──
 let _bcModelPath=null;
 let bcSession=null, bcInImg='image', bcInAux='aux', bcOutLogits=null, bcOutSpeed=null, _bcErrLogged=false;
+let bcOutStop=null, bcStopThr=0.5;
 async function loadBcPolicy(){
   if(MOVE_MODE!=='bc') return;
   const mp=process.env.BC_MODEL ? path.resolve(process.env.BC_MODEL) : path.join(__dirname,'data','bc_policy.onnx');
@@ -14608,12 +14609,18 @@ async function loadBcPolicy(){
     bcInAux=ins.find(n=>/aux/i.test(n))||ins[1];
     bcOutLogits=outs.find(n=>/logit/i.test(n))||outs[0];
     bcOutSpeed=outs.find(n=>/speed/i.test(n))||null;    // 速度頭は任意 (無ければ常に全速)
+    // 止まる頭も任意。あれば「止まる/歩く」はこちらで決め、速度頭は歩くときの速さだけを担う
+    //   (お手本の速さはほぼ 0 か全速の二択。速度 1 本で学ぶと迷う場面で 0.3 くらいに丸まり、
+    //    止まらずに壁へ踏み出す)。しきい値はノートブックが検証で選んで meta に書く
+    bcOutStop=outs.find(n=>/stop/i.test(n))||null;
+    bcStopThr=process.env.BC_STOP_P!=null ? envNum('BC_STOP_P', 0.5) : (m.stop_threshold!=null ? +m.stop_threshold : 0.5);
     const H=bcCfg.h, W=bcCfg.w, A=bcAuxMeta.auxDim;
     await sess.run({[bcInImg]:new ort.Tensor('float32', new Float32Array(3*H*W), [1,3,H,W]),
                     [bcInAux]:new ort.Tensor('float32', new Float32Array(A), [1,A])});
     bcSession=sess;
     console.log(`[BC] ${path.basename(mp)} OK  in=${bcInImg}(3x${H}x${W}),${bcInAux}(${A})  `
-      + `out=${bcOutLogits}${bcOutSpeed?','+bcOutSpeed:''}  ${m.dummy?'(★ 配線確認用のモデル)':''}`);
+      + `out=${bcOutLogits}${bcOutSpeed?','+bcOutSpeed:''}${bcOutStop?','+bcOutStop+'(≥'+bcStopThr+')':''}`
+      + `  ${m.dummy?'(★ 配線確認用のモデル)':''}`);
   }catch(e){
     console.warn('[BC] 読み込み失敗 → pursuit で歩きます:', e.message);
     bcSession=null;
@@ -14655,13 +14662,14 @@ async function bcPrefetch(){
   try{
     const out=await bcSession.run({[bcInImg]:new ort.Tensor('float32', im, [N,3,H,W]),
                                    [bcInAux]:new ort.Tensor('float32', ax, [N,A])});
-    const lg=out[bcOutLogits].data, sp=bcOutSpeed?out[bcOutSpeed].data:null;
+    const lg=out[bcOutLogits].data, sp=bcOutSpeed?out[bcOutSpeed].data:null, st=bcOutStop?out[bcOutStop].data:null;
     for(let n=0;n<N;n++){
       // argmax。sampleLogits と違って乱数を引かないので、同じ種の pursuit と並べたときに
       // 歩き方以外の乱数 (欲求・社交・事件) の流れが揃う (tools/bc-eval.js の前提)
       const l0=lg[n*3], l1=lg[n*3+1], l2=lg[n*3+2];
       const act = (l0>=l1 && l0>=l2) ? 0 : (l1>=l2 ? 1 : 2);
-      const speed = sp ? Math.max(0, Math.min(1, sp[n])) : null;
+      let speed = sp ? Math.max(0, Math.min(1, sp[n])) : null;
+      if(st && st[n]>=bcStopThr) speed=0;                // 止まって向き直る (速度 0 → 回頭は rot×pivotRate)
       _bcActs.set(batch[n][0], {act, speed, carTtc:batch[n][1].aux[14]});
     }
   }catch(e){
@@ -14678,7 +14686,7 @@ const WALK_EVAL_R   = envNum('WALK_EVAL_R', 0.3);     // 人どうしがこれ�
 const WALK_EVAL_CAR = envNum('WALK_EVAL_CAR', 0.5);   // 車の中心からこれ以内 = 接触
 const _wev={ticks:0, walking:0, stalled:0, dist:0, started:0, arrived:0, tripT:[],
             replans:0, unstick:0, sampWalk:0, personContacts:0, carContacts:0, viols0:null,
-            onRoad:0, sidewalk:0, crosswalk:0, roadway:0, roadwayXing:0, pivot:0};
+            onRoad:0, sidewalk:0, crosswalk:0, roadway:0, roadwayXing:0, pivot:0, pivotFlip:0};
 const _wevNear=[];
 function walkEvalTick(){
   _wev.ticks++;
@@ -14686,10 +14694,18 @@ function walkEvalTick(){
   const sample = (_wev.ticks%5)===0;                   // 接触は 5tick ごと (毎 tick は重い)
   for(const a of agents){
     if(MW.isIndoors(a) || a.atDoor || a.mode==='hold' || (a.talk && a.talk.until>simNow())
-       || (ptActive(a) && !a.pastime.walk)){ a._evx=null; continue; }
+       || (ptActive(a) && !a.pastime.walk)){ a._evx=null; a._evth=null; a._evPd=0; continue; }
     _wev.walking++;
     if(a.stall>=UNSTICK_STALL) _wev.stalled++;
-    if(a.walkPivot) _wev.pivot++;
+    // 向き直りの左右反転: 足を止めたまま前の tick と逆へ向き直った。迷って左右に揺れている印
+    //   (立ち往生の判定は回った角度の合計なので、揺れていても 1 周ぶん揺れるまで数えない)
+    if(a.walkPivot){
+      _wev.pivot++;
+      const dir=a._evth!=null ? Math.sign(Math.atan2(Math.sin(a.th-a._evth), Math.cos(a.th-a._evth))) : 0;
+      if(dir && a._evPd && dir!==a._evPd) _wev.pivotFlip++;
+      a._evPd=dir;
+    }else a._evPd=0;
+    a._evth=a.th;
     const stepD = a._evx!=null ? Math.hypot(a.x-a._evx, a.y-a._evy) : 0;   // この tick に歩いた距離
     // 道路の上で、歩道 / 横断歩道 / 車道 のどこを歩いているか (歩行者専用路は全面が歩道なので数えない)。
     //   ★ **歩いた距離で数える。** tick の数で数えると、壁際 (= 歩道の上) で立ち往生している人が
@@ -14732,6 +14748,7 @@ function walkEvalReport(){
     tripMean:t.length?+(t.reduce((s,v)=>s+v,0)/t.length).toFixed(1):null, tripP50:q(0.5), tripP90:q(0.9),
     stallPct:+(_wev.stalled/Math.max(1,_wev.walking)*100).toFixed(2),
     pivotPct:+(_wev.pivot/Math.max(1,_wev.walking)*100).toFixed(2),     // 足を止めて向き直っている
+    pivotFlipPct:+(_wev.pivotFlip/Math.max(1,_wev.pivot)*100).toFixed(2), // 向き直りのうち、前の tick と逆向き
     // 道路 (歩行者専用を除く) の上を歩いた距離のうち、どこを歩いたか
     sidewalkPct:+(_wev.sidewalk/Math.max(1,_wev.onRoad)*100).toFixed(1),
     crosswalkPct:+(_wev.crosswalk/Math.max(1,_wev.onRoad)*100).toFixed(1),
@@ -14848,7 +14865,9 @@ async function stepAll(){
         a.walkMul=bcOut.speed;
         a.walkWait=bcOut.speed<BC_STOP && bcOut.carTtc<1;
       }
-      a.walkWhy = action!==0 ? 'turn' : a.walkWait ? 'car' : 'go';   // /walkstat が読む
+      // 止まって向きを変えている = お手本の向き直り (pivot) と同じ。詰まりの数え方は回頭と同じなので変わらない
+      a.walkPivot = action!==0 && bcOut.speed!=null && bcOut.speed<BC_STOP;
+      a.walkWhy = a.walkPivot ? 'pivot' : action!==0 ? 'turn' : a.walkWait ? 'car' : 'go';   // /walkstat が読む
       // 向き直りの速さもお手本 (walk.js step) と同じ規則にする: 足が遅いほど速く向き直る。
       //   お手本は速度 = 向きのずれから決まる align で、回頭は rot×(turnRate〜pivotRate)。
       //   回頭を rot 固定にすると、止まって向き直る場面 (歩行 tick の 2〜3 割) が 4 倍遅くなる。
