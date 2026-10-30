@@ -14372,7 +14372,10 @@ function computeWalkAux(a){
 // 自然な歩行。向きと速度を決めて a に書き、行動 0 (前進) を返す。
 //   ★ 待っているときは stall を進めない。足を止めているのは詰まりではないので、
 //     ここを混同すると「縁石で待つ → 詰まり判定 → 経路引き直し」で永久に渡れなくなる。
-function naturalWalk(a, move, rot){
+// お手本の答え (向き・速さ・待つか) を出すだけで、a には何も書かない。
+//   naturalWalk と、DAgger の記録 (bc で歩いている人に「お手本ならどうしたか」を聞く) の両方がここを通る。
+//   近傍は neighborsClosest (乱数を引かない入口)、WALK.step も a を書き換えないので、聞くだけなら街は変わらない。
+function naturalWalkPlan(a, move, rot){
   // 社交用のランダムな近傍抽出ではなく、最も近い人を安定して拾う。
   // 混雑時にも目の前の相手を確実に避けられ、進行方向が tick ごとに揺れない。
   SOC.neighborsClosest(SOC_STATE, a, _walkNear, WALK_NEAR_MAX, WALK_CFG.sepRange);
@@ -14383,11 +14386,14 @@ function naturalWalk(a, move, rot){
         _walkCars.push(c);
     }
   }
-  const r=WALK.step(WALK_CFG, a, {
+  return WALK.step(WALK_CFG, a, {
     near:_walkNear, cars:_walkCars, move, rot,
     onRoadway:onRoadwayAt,
     passable:(x,y,th,d)=>passableToward(x,y,th,d),
   });
+}
+function naturalWalk(a, move, rot){
+  const r=naturalWalkPlan(a, move, rot);
   a.th=(r.th+Math.PI*2)%(Math.PI*2);
   a.walkMul=r.speed;
   a.walkWait=r.wait;
@@ -14445,7 +14451,12 @@ function unstickAction(a, move, rot){
 // ★ 既定 (BC_RECORD も MOVE_MODE=bc も無し) では stepAll から bcPrefetch を**呼ばない**。
 //   await を 1 つ増やすだけでもマイクロタスクの順序が変わりうるので、挙動と乱数消費を
 //   一切変えないことを優先する。記録も推論 (argmax) も乱数を引かない。
-const BC_RECORD = process.env.BC_RECORD === '1' && MOVE_MODE === 'pursuit';
+//   BC_RECORD=1 + MOVE_MODE=bc … **DAgger**。真似た住民を自分の判断で歩かせ、行き着いた場面に
+//                  「お手本ならどうしたか」(naturalWalkPlan に聞くだけ) をラベルとして付ける。
+//                  お手本の道だけで学ぶと、お手本が通らない場面 (壁を向いた・車道へはみ出した) で
+//                  どうすればいいかを一度も見ない。真似た住民はまさにそこへ迷い込むので、そこを撮り足す。
+const BC_RECORD = process.env.BC_RECORD === '1';
+const BC_DAGGER = BC_RECORD && MOVE_MODE === 'bc';
 const BC_ON     = BC_RECORD || MOVE_MODE === 'bc';
 const BC_EVERY  = Math.max(1, Math.round(envNum('BC_EVERY', 5)));      // 1 人を何 tick ごとに撮るか
 const BC_MAX    = Math.max(1, Math.round(envNum('BC_MAX', 5000)));     // 上限サンプル数 (ディスク対策)
@@ -14456,8 +14467,8 @@ const BC_STOP   = envNum('BC_STOP', 0.05);    // 速度頭がこれ未満なら�
 // 起動直後は撮らない。湧いた直後の住民は向きがでたらめで、全員がその場で回頭する
 // (実測: 最初の 24tick は 前進0.3% / 右77%)。この偏りを数千件の中に混ぜないため。
 const BC_START  = Math.max(0, Math.round(envNum('BC_START', 200)));
-if(process.env.BC_RECORD==='1' && !BC_RECORD)
-  console.warn('[BC] BC_RECORD は MOVE_MODE=pursuit のときだけ記録する (お手本が pursuit なので)');
+if(BC_DAGGER && !WALK_NATURAL)
+  console.warn('[BC] DAgger のお手本は naturalWalk だけ (WALK_NATURAL=0 では記録しません)');
 // aux の作り方。buildPersonaMeta に通せる persona meta と同じ鍵で書く (buildAux をそのまま使うため)。
 //   aux_dim=16 = compass3 + visited4 + social2 + obstacle3 + walk4。
 //   walk4 (crowd_left/right, car_ttc, curb_ahead) は naturalWalk が見ているものと同じ信号。
@@ -14508,12 +14519,22 @@ let _bcRec=null, _bcTexWarned=false;
 const _bcPending=new Map();     // この tick に撮った観測 (住民 → 観測)。ラベルは stepAll が付ける
 const _bcActs=new Map();        // MOVE_MODE=bc: この tick の操作 (住民 → {act, speed})
 function bcInitRecorder(){
-  if(!BC_RECORD) return;
-  bcSetup(bcRenderSpec(), BC_AUX_SPEC);
-  const tag=process.env.BC_TAG || `s${process.env.SIM_SEED||CITY_SEED||0}_${Date.now().toString(36)}`;
+  if(!BC_RECORD || (BC_DAGGER && !WALK_NATURAL)) return;
+  if(BC_DAGGER && !bcSession){
+    // モデル無しだと全員 pursuit で歩く = ただのお手本の記録になり、DAgger の印と中身が食い違う
+    console.warn('[BC] DAgger はモデルが要る (MOVE_MODE=bc で読めなかった) → 記録しません');
+    return;
+  }
+  // DAgger は loadBcPolicy が meta の描画・aux で bcSetup 済み。**撮り足す絵は真似た住民が見ている絵**なので
+  // 作り直さない (既定値で作り直すと、古いデータと違う設定のモデルで撮ったときに食い違う)
+  if(!BC_DAGGER) bcSetup(bcRenderSpec(), BC_AUX_SPEC);
+  const seed=+(process.env.SIM_SEED||CITY_SEED||0);
+  const tag=process.env.BC_TAG || `${BC_DAGGER?'d':''}s${seed}_${Date.now().toString(36)}`;
   _bcRec=new BC.Recorder(BC_DIR, {h:bcCfg.h, w:bcCfg.w, auxDim:bcAuxMeta.auxDim,
     shardSize:BC_SHARD, max:BC_MAX, prefix:tag,
-    runMeta:{seed:+(process.env.SIM_SEED||CITY_SEED||0), cars:FAST_CARS, pop:NUM_AGENTS},
+    // dagger … 真似た住民が歩いた場面 (ラベルはお手本に聞いた答え)。policy … そのとき歩かせたモデル
+    runMeta:Object.assign({seed, cars:FAST_CARS, pop:NUM_AGENTS},
+                          BC_DAGGER ? {dagger:1, policy:path.basename(_bcModelPath)} : {}),
     meta:{render:bcSpec, aux_spec:bcAuxSpec, aux_layout:BC_AUX_LAYOUT,
           // 学習した方策を同じ歩幅で動かすための値。stepAll の pursuit 刻みと同じ
           rot_per_tick:((personaMeta[PERSONA_DEFS[0].id]||{}).rotPerDecision||ROT_PER_DECISION_DEF)/PURSUIT_SUB,
@@ -14525,33 +14546,52 @@ function bcInitRecorder(){
           world:WORLD.solidBuildings?'ALIGNED':'LEGACY'}});
   // 早送りの最後は process.exit なので、書きかけの shard はここで必ず書く
   process.on('exit', ()=>{ try{ _bcRec.flush(); }catch(e){ console.error('[BC] flush:', e.message); } });
-  console.log(`[BC] 記録 ON → ${BC_DIR} (${bcCfg.w}x${bcCfg.h} RGB + aux${bcAuxMeta.auxDim}, `
+  console.log(`[BC] 記録 ON${BC_DAGGER?' (DAgger: '+path.basename(_bcModelPath)+' で歩かせる)':''} → ${BC_DIR} `
+    + `(${bcCfg.w}x${bcCfg.h} RGB + aux${bcAuxMeta.auxDim}, `
     + `${BC_EVERY}tick ごと, 上限 ${BC_MAX}件, お手本=${WALK_NATURAL?'naturalWalk':'pursueAction'})`);
 }
-// stepAll の pursuit 分岐の直後に呼ぶ。th0 からの向きの変化を離散行動に丸めてラベルにする。
-function bcRecordStep(a, ob, action, rot, gait){
-  const dth=Math.atan2(Math.sin(a.th-ob.th), Math.cos(a.th-ob.th));
+// お手本の答え lab = {th: 決めた向き, speed, wait, why, gait, learner?} をラベルにして 1 件書く。
+//   pursuit … stepAll の pursuit 分岐の直後 (お手本が実際に歩いた答え)
+//   DAgger  … bc 分岐の手前 (お手本に聞いただけの答え。learner = 真似た住民が実際に出した操作)
+// どちらも th0 (tick の頭で撮ったときの向き) からの変化を離散行動に丸める。
+const _bcDag={n:0, agree:0, spdErr:0, stopN:0, stopMiss:0};
+function bcRecordStep(a, ob, lab, rot){
+  const dth=Math.atan2(Math.sin(lab.th-ob.th), Math.cos(lab.th-ob.th));
   const act=BC.labelFromTurn(dth, rot);
   if(!_bcRec.add(ob.img, ob.aux, act, {
     dth_rot:dth/rot,
     // 前進の速度倍率。自然歩行は「曲がりながら進む」ので、ラベルが回頭でも実際の値を残す
-    speed: action===0 ? (a.walkMul==null?1:a.walkMul) : 0,
-    wait: a.walkWait?1:0, blocked: a.walkWhy==='blocked'?1:0, navigate: a.path?1:0,
-    agent:_bcRec.agentNo(a.aid), tick:stepCount, x:ob.x, y:ob.y, th:ob.th, gait})) return;   // 上限の後
+    speed: lab.speed==null?1:lab.speed,
+    wait: lab.wait?1:0, blocked: lab.why==='blocked'?1:0, navigate: a.path?1:0,
+    agent:_bcRec.agentNo(a.aid), tick:stepCount, x:ob.x, y:ob.y, th:ob.th, gait:lab.gait})) return;   // 上限の後
+  // DAgger: 真似た住民がお手本とどれだけ食い違っていたか。止まるべき所 (お手本の速さ<BC_STOP) で
+  // 止まらなかった割合が、壁への踏み出しの元
+  const L=lab.learner;
+  if(L){
+    const d=_bcDag, sp=lab.speed==null?1:lab.speed;
+    d.n++; if(L.act===act) d.agree++;
+    if(L.speed!=null){ d.spdErr+=Math.abs(L.speed-sp);
+      if(sp<BC_STOP){ d.stopN++; if(L.speed>=BC_STOP) d.stopMiss++; } }
+  }
   const r=_bcRec;
   if(r.total%1000===0 || r.done){
     const pc=k=>(r.counts[k]/Math.max(1,r.total)*100).toFixed(1);
+    const d=_bcDag, dn=Math.max(1,d.n);
     console.log(`[BC] 記録 ${r.total}/${BC_MAX}  前進${pc(0)}% 左${pc(1)}% 右${pc(2)}%`
+      + (d.n ? `  | 真似た住民とお手本: 操作一致 ${(d.agree/dn*100).toFixed(1)}%  速さの差 ${(d.spdErr/dn).toFixed(3)}`
+             + `  止まるべき所 ${d.stopN}件中 止まらず ${d.stopMiss}` : '')
       + (r.done ? ' — 上限に達したので記録を止めます' : ''));
   }
 }
 
 // ── 推論 ──
+let _bcModelPath=null;
 let bcSession=null, bcInImg='image', bcInAux='aux', bcOutLogits=null, bcOutSpeed=null, _bcErrLogged=false;
 async function loadBcPolicy(){
   if(MOVE_MODE!=='bc') return;
   const mp=process.env.BC_MODEL ? path.resolve(process.env.BC_MODEL) : path.join(__dirname,'data','bc_policy.onnx');
   const metaP=mp.replace(/\.onnx$/, '_meta.json');
+  _bcModelPath=mp;
   if(!ort || !fs.existsSync(mp)){
     console.warn(`[BC] ${ort?path.basename(mp)+' が無い':'onnxruntime が無い'} → pursuit で歩きます`);
     return;
@@ -14595,10 +14635,14 @@ async function bcPrefetch(){
   for(let i=0;i<agents.length;i++){
     const a=agents[i];
     if(a.atDoor || MW.isIndoors(a)) continue;           // この tick は歩かない人
-    if(rec){
-      // 人ごとに位相をずらして撮る (同じ tick に全員を撮ると 1 枚ごとの負荷が偏る)
-      if((i+stepCount)%BC_EVERY===0) _bcPending.set(a, bcObserve(a));
-    }else batch.push([a, bcObserve(a)]);
+    // 人ごとに位相をずらして撮る (同じ tick に全員を撮ると 1 枚ごとの負荷が偏る)
+    const take = rec && (i+stepCount)%BC_EVERY===0;
+    if(inf){
+      // DAgger は推論に渡した絵をそのまま記録にも使う (真似た住民が見て判断した絵と 1 画素も違わない)
+      const ob=bcObserve(a);
+      batch.push([a, ob]);
+      if(take) _bcPending.set(a, ob);
+    }else if(take) _bcPending.set(a, bcObserve(a));
   }
   if(!batch.length) return;
   const N=batch.length, H=bcCfg.h, W=bcCfg.w, HW=H*W, A=bcAuxMeta.auxDim;
@@ -14787,6 +14831,15 @@ async function stepAll(){
       action = WALK_NATURAL ? naturalWalk(a, move*gait, rot) // 人をよけ、車を待ち、曲がりながら歩く
                             : pursueAction(a, move, rot);  // 従来の決定論追従
     }else if(bcOut){
+      // DAgger: いまの場面でお手本ならどうしたかを聞いて記録する (聞くだけ。歩くのは下の bcOut)。
+      //   rot は速さで伸ばす前の値 = pursuit の記録と同じ基準で丸める
+      if(BC_DAGGER && _bcRec && _bcPending.size){
+        const ob=_bcPending.get(a);
+        if(ob){
+          const r=naturalWalkPlan(a, move*gait, rot);
+          bcRecordStep(a, ob, {th:r.th, speed:r.speed, wait:r.wait, why:r.why, gait, learner:bcOut}, rot);
+        }
+      }
       action=bcOut.act;                                    // 学習した D 層 (そのまま/左/右)
       // 速度頭があるときだけ緩める・止まる (無ければ常に全速)。止まっているのが車の手前 (car_ttc<1) なら
       // naturalWalk の「待つ」と同じく詰まりに数えない。何も無いのに止まったら数える
@@ -14814,9 +14867,10 @@ async function stepAll(){
     //   その場で回頭させると真似た住民がほとんど前へ進まない (src/bc.js の「運動学」)。
     //   止まるのは速度頭が 0 を出したとき (全方位ふさがり・車待ち) だけ。
     // 記録: tick の頭で撮った観測に、pursuit がいま決めた向きの変化をラベルとして付ける
-    if(BC_RECORD && usePursuit && _bcPending.size){
+    if(BC_RECORD && !BC_DAGGER && usePursuit && _bcPending.size){
       const ob=_bcPending.get(a);
-      if(ob) bcRecordStep(a, ob, action, rot, gait);
+      if(ob) bcRecordStep(a, ob, {th:a.th, gait, wait:a.walkWait, why:a.walkWhy,
+                                  speed: action===0 ? (a.walkMul==null?1:a.walkMul) : 0}, rot);
     }
     if(action===0 || bcOut){
       // 自然歩行のときは速度倍率が乗る (詰まったら緩め、縁石では 0 になる)
