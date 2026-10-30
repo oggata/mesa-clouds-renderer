@@ -166,3 +166,4 @@ __pycache__/
 # 模倣学習 (BC_RECORD=1) で集めた目線画像とラベル。数千件で数十MBになるのでコミットしない
 data/bc/
 data/bc.zip
+data/bpol/

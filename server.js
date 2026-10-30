@@ -336,6 +336,7 @@ const TASTE = require('./src/taste.js');
 // 動作スキル (D 層) の模倣学習: pursuit の歩き方を記録して小さい CNN に真似させる。
 // ラベルの落とし方と .npy の読み書きはここ (ツールと共用するため server.js の外に置く)。
 const BC = require('./src/bc.js');
+const BPOL = require('./src/bpol.js');
 const TECH_ON = process.env.TECH !== '0' && process.env.CITY_EVOLVE !== '0';
 const { OTHER, ROAD, BUILDING, TREE } = MW;
 // 道路のクラス分け・オートタイルのマスク・アトラスの UV。
@@ -8302,7 +8303,9 @@ function vecCandidates(a){
 
 // 欲求ベクトルの材料
 const _vecDes=new Float32Array(VEC.NC);
-function vecDesire(a){
+function vecDesire(a){ return VEC.desire(vecDesireInput(a), _vecDes); }
+// 欲求ベクトルの材料だけ (B 層の方策 bpol.js も同じものを生の状態として見る)
+function vecDesireInput(a){
   const tr=traitsOf(a), era=techEra();
   // 始業のずれ (アナログは人によってバラバラ、PC は揃う) と、夜型/朝型の個人差
   const spread=[1.5,0,1,1][era]||0;
@@ -8310,24 +8313,99 @@ function vecDesire(a){
   const nightOwl = TECH_ON && CITY && CITY.tech ? (techTraits(a).includes('night')?1.5:0) : 0;
   const chrono=(_vecHash(a.aid+':chrono')-0.5)*1.2 + nightOwl;
   const worker=!!a.work && !((a.def&&a.def.age!=null) && a.def.age<16);
-  return VEC.desire({
+  return {
     hunger:a.hunger||0, fatigue:a.fatigue||0, supply:a.supply||0, bored:a.bored||0, sick:a.sick||0,
     vn:vecState(a), hour:gameHour(), weekend:isWeekend(), era,
     worker, student:!!a.school, dutyShift:shift, chrono,
     traits:{curiosity:tr[0], sociability:tr[2], diligence:tr[3], thrift:tr[4], homebody:tr[7]},
-  }, _vecDes);
+  };
 }
 const vecIsNight = () => VEC.circadian(gameHour(), VEC.ERA_SLEEP_MID[techEra()]) > 0.35;
 
 // 1 人ぶんの決定。VEC_EVERY tick に 1 回だけ計算し、その間は同じ決定を返す
 //   (needOf は 1 人 1 tick に何度も呼ばれるので、毎回照合すると重い)
+// ── 意思決定 (B 層) の模倣学習 (src/bpol.js) ──
+//   B_RECORD=1 … vec の決定を「状態 + 候補 → 選んだ候補」として data/bpol/ に書く
+//                B_MODE=net と一緒なら DAgger (網で選んで暮らし、行き着いた場面に vec の答えを付ける)
+//   B_MODE=net … data/bpol.json の網で選ぶ。無ければ vec のまま
+// ★ どちらも無ければ vecDecide は従来とまったく同じ (B_ON が偽なら vecDesire を通る)。乱数は引かない。
+const B_RECORD = process.env.B_RECORD === '1';
+const B_MODE   = process.env.B_MODE === 'net' ? 'net' : 'vec';
+const B_ON     = B_RECORD || B_MODE === 'net';
+const B_EVERY  = Math.max(1, Math.round(envNum('B_EVERY', 100)));  // 続けた決定を何回に 1 回撮るか (変えた決定は全部)
+const B_MAX    = Math.max(1, Math.round(envNum('B_MAX', 20000)));
+const B_DIR    = process.env.B_DIR ? path.resolve(process.env.B_DIR) : path.join(__dirname, 'data', 'bpol');
+let _bRec=null, _bNet=null;
+const _bStat={n:0, agree:0, byKind:{}, expKind:{}, dsum:new Float64Array(VEC.NC)};
+function bpolInit(){
+  if(!B_ON) return;
+  if(B_MODE==='net'){
+    const mp=process.env.B_MODEL ? path.resolve(process.env.B_MODEL) : path.join(__dirname,'data','bpol.json');
+    try{ _bNet=BPOL.loadNet(mp);
+      // いまの行き先への上乗せ (bpol.js stick_bias) を試しに変えるとき。既定は学習時に選んだ値
+      if(process.env.B_STICK!=null) _bNet.stick=envNum('B_STICK', _bNet.stick); console.log(`[BPol] ${path.basename(mp)} OK  (学習 ${(_bNet.meta.trained_on||{}).n||'?'}件, 検証: 変えた決定の行き先 一致 ${(((_bNet.meta.trained_on||{}).val_acc||0)*100).toFixed(1)}%)`); }
+    catch(e){ console.warn(`[BPol] ${path.basename(mp)} を読めない → vec で選びます:`, e.message); _bNet=null; }
+  }
+  if(B_RECORD){
+    if(!VEC_ON){ console.warn('[BPol] B_RECORD は VEC=1 のときだけ (お手本が vec なので)'); return; }
+    const seed=+(process.env.SIM_SEED||CITY_SEED||0), dag=B_MODE==='net' && !!_bNet;
+    _bRec=new BPOL.Recorder(B_DIR, {max:B_MAX, prefix:process.env.B_TAG||`${dag?'d':''}s${seed}_${Date.now().toString(36)}`,
+      runMeta:Object.assign({seed, pop:NUM_AGENTS, start_era:TECH_START_ERA}, dag?{dagger:1}:{}),
+      meta:{expert:'VEC.match', every:B_EVERY, vec_every:VEC_EVERY, travel_w:VEC.TRAVEL_W, stick:VEC.STICK}});
+    process.on('exit', ()=>{ try{ _bRec.flush(); }catch(e){ console.error('[BPol] flush:', e.message); } });
+    console.log(`[BPol] 記録 ON${dag?' (DAgger)':''} → ${B_DIR} (行き先を変えた決定は全部、続けた決定は ${B_EVERY} 回に 1 回, 上限 ${B_MAX}件)`);
+  }
+}
+// vecDecide から: m は vec (お手本) の決定。網があれば網の選んだ候補で m を作り直して返す
+function bpolDecide(a, din, d, cands, vopt, m){
+  const tr=traitsOf(a);
+  const S=BPOL.stateFeatures(Object.assign({}, din, {traits:tr}));
+  if(_bRec && !_bRec.done && m.best){
+    // ★ **行き先を変えた決定は全部撮り、続けた決定は B_EVERY 回に 1 回だけ撮る。**
+    //   vec は約 1 秒ごとに選び直すが、99.5% は「いまの行き先を続ける」(STICK の上乗せ)。
+    //   均等に撮ると「続ける」だけで 99% 当たり、網は何も学ばない (実測: 学んだ欲求に性格の差がほぼ出なかった)。
+    //   学習側は 続ける/変える の重みを揃える (b_policy.ipynb)
+    const sw = m.best.key!==vopt.current;
+    a._bN=(a._bN||0)+1;
+    if(sw || a._bN%B_EVERY===0){
+      const C=new Float32Array(cands.length*BPOL.C_DIM);
+      for(let k=0;k<cands.length;k++) BPOL.candFeatures(cands[k], vopt.current, C, k*BPOL.C_DIM);
+      // 各候補の点は VEC.match が k._s に残している (この直後に網が選び直すと選んだ 1 つだけ上書きされるので、先に写す)
+      _bRec.add(S, C, cands.indexOf(m.best), [_bRec.agentNo(a.aid), stepCount, cands.length, din.era, sw?1:0],
+                cands.map(k=>k._s), d);
+      if(_bRec.total%5000===0 || _bRec.done) console.log(`[BPol] 記録 ${_bRec.total}/${B_MAX}`);
+    }
+  }
+  if(!_bNet || !cands.length) return m;
+  const {index, D}=BPOL.choose(_bNet, S, cands, vopt.current);
+  const pick=cands[index];
+  _bStat.n++; if(pick===m.best) _bStat.agree++;
+  _bStat.byKind[pick.kind]=(_bStat.byKind[pick.kind]||0)+1;
+  if(m.best) _bStat.expKind[m.best.kind]=(_bStat.expKind[m.best.kind]||0)+1;
+  for(let c=0;c<VEC.NC;c++) _bStat.dsum[c]+=D[c]-d[c];
+  if(pick===m.best) return m;
+  // 選んだ候補 1 つで照合し直す = 寄与 (contrib)・満たされ方 (fit) が網の選んだ場所のものになる
+  return VEC.match(d, [pick], vopt);
+}
+function bpolReport(){
+  if(!_bNet) return;
+  const n=Math.max(1,_bStat.n), pc=o=>Object.fromEntries(Object.entries(o).map(([k,v])=>[k,+(v/n*100).toFixed(1)]));
+  console.log('[BPolJSON] '+JSON.stringify({decisions:_bStat.n, agree:+(_bStat.agree/n).toFixed(4),
+    kinds:pc(_bStat.byKind), expertKinds:pc(_bStat.expKind),
+    // 学んだ欲求ベクトルと vec の欲求ベクトルの差の平均 (チャンネル別)。網が何を強く/弱く欲しがるか
+    desireBias:Object.fromEntries(VEC.CH.map((c,i)=>[c.id, +(_bStat.dsum[i]/n).toFixed(3)]))}));
+}
+
 let _vecUnmetTalkAt=0;
 function vecDecide(a){
   if(a._vec && (_simTicks - a._vecAt) < VEC_EVERY && a._vecAt<=_simTicks) return a._vec;
-  const d=vecDesire(a);
+  const din=B_ON ? vecDesireInput(a) : null;
+  const d=din ? VEC.desire(din, _vecDes) : vecDesire(a);
   const cands=vecCandidates(a);
   const tr=traitsOf(a);
-  const m=VEC.match(d, cands, {current:a.lastVecKey, fatigue:a.fatigue||0, thrift:tr[4]});
+  const vopt={current:a.lastVecKey, fatigue:a.fatigue||0, thrift:tr[4]};
+  let m=VEC.match(d, cands, vopt);
+  if(B_ON) m=bpolDecide(a, din, d, cands, vopt, m);   // B 層の方策: 記録 / 学んだ網で選び直す
   m.desire=Float32Array.from(d);
   m.need=VEC.needOf(m, vecIsNight());
   m.unmetCh=VEC.unmetChannel(d, cands);
@@ -19574,6 +19652,7 @@ async function fastRun(){
   }
   fastReport(gameDay(), t0);
   if(WALK_EVAL) walkEvalReport();     // tools/bc-eval.js が拾う 1 行
+  bpolReport();                       // B_MODE=net のときだけ (tools/b-eval.js が拾う)
   // 掃引 (tools/agglo-sweep.js) が拾う 1 行。**人が読む行とは別に出す** —
   // ログの書式を変えたときに集計側が黙って壊れるのを避けるため。
   const S=spatialStats();
@@ -19998,6 +20077,7 @@ function startLoops(){
   logMoveCadence();
   await loadBcPolicy();          // MOVE_MODE=bc のときだけ (無ければ pursuit)
   bcInitRecorder();              // BC_RECORD=1 のときだけ
+  bpolInit();                    // B_RECORD=1 / B_MODE=net のときだけ
   await loadHlpSession();        // 学習したハイポリシー (HLP_NET=1 のときだけ)
   hlpAttach();                   // HLP/LLP に世界と乱数を渡す
 
