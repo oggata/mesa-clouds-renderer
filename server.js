@@ -333,6 +333,9 @@ const VEC = require('./src/vec.js');
 // 見た目の好み (MobileCLIP-S0 の空間)。行ったことの無い店にも「見た目が好み」で効く。
 // 埋め込みは tools/clip/embed.mjs が事前に作った data/clip_emb.json を読むだけで、推論はしない。
 const TASTE = require('./src/taste.js');
+// 動作スキル (D 層) の模倣学習: pursuit の歩き方を記録して小さい CNN に真似させる。
+// ラベルの落とし方と .npy の読み書きはここ (ツールと共用するため server.js の外に置く)。
+const BC = require('./src/bc.js');
 const TECH_ON = process.env.TECH !== '0' && process.env.CITY_EVOLVE !== '0';
 const { OTHER, ROAD, BUILDING, TREE } = MW;
 // 道路のクラス分け・オートタイルのマスク・アトラスの UV。
@@ -826,6 +829,19 @@ async function loadRaycastTextures(){
     rcTex[treeTexIndex()]=f;
     console.log('[Raycast] tree.jpg 無し → 無地で代替');
   }
+  // 写真の無い種類 (公園・グラウンド = open:true) は fallbackColor の無地で埋める。
+  //   ★ 埋めないと 2 つの形で壊れていた:
+  //     ・下の rcTexReady が every() なので**観測用テクスチャ全体が無効**になり、
+  //       FPV が空と地面だけの絵になる (open を足した時点から 32/34 で ready=false だった)
+  //     ・敷地のセルは MAP 上 BUILDING = 通れないのに、レイが当たっても描かれず
+  //       「見えないのに通れない」になる (木で一度やった失敗と同じ形)
+  BLDG_TYPES.forEach((bt,i)=>{
+    if(rcTex[i] || bt.textureFile) return;          // 写真があるはずの種類の欠けは直さない (警告のまま)
+    const f=new Float32Array(RC_TW*RC_TH*3), col=bt.fallbackColor||0x808080;
+    const R=((col>>16)&255)/255, G=((col>>8)&255)/255, B=(col&255)/255;
+    for(let k=0;k<f.length;k+=3){ f[k]=R; f[k+1]=G; f[k+2]=B; }
+    rcTex[i]=f;
+  });
   rcTexReady = rcTex.length>0 && rcTex.every(t=>t);
   console.log(`[Raycast] textures ${rcTex.filter(t=>t).length}/${rcTex.length} loaded  ready=${rcTexReady}`);
 }
@@ -919,7 +935,10 @@ function drawAgentSprites(buf, cfg, self, others, zbuf){
 
 function renderFPImageCfg(map, agent, cfg, others){
   const W=cfg.w, H=cfg.h, HW=H*W;
-  const zbuf = FPV_AGENTS ? new Float32Array(W).fill(1e9) : null;
+  // 人を描くか。cfg.agents を持たない cfg (persona meta 由来) は従来どおり FPV_AGENTS に従う。
+  // BC の目線 (bcRenderCfg) だけが明示的に true を渡す — 「人をよける」を画像から学ばせるため。
+  const drawAg = cfg.agents!=null ? cfg.agents : FPV_AGENTS;
+  const zbuf = drawAg ? new Float32Array(W).fill(1e9) : null;
   const sky=cfg.sky, fl=cfg.floor, FOV=cfg.fov;
   const buf=getRenderBuf(W,H);
   // 背景: 上半分=空 / 下半分=地面
@@ -1001,7 +1020,7 @@ function renderFPImageCfg(map, agent, cfg, others){
       buf[pi]=tex[ti]*br; buf[HW+pi]=tex[ti+1]*br; buf[2*HW+pi]=tex[ti+2]*br;
     }
   }
-  if(FPV_AGENTS && others) drawAgentSprites(buf, cfg, agent, others, zbuf);
+  if(drawAg && others) drawAgentSprites(buf, cfg, agent, others, zbuf);
   return buf;
 }
 
@@ -12087,6 +12106,7 @@ function onArrive(a, dest){
   // HLP が選び直す。PERCEPT=off (既定) では走らせない = 既存挙動のまま。
   if(HLP_ON && PERCEPT_MODE!=='off' && a.optSpec) LLP.verifyArrival(a, dest, a.optSpec, hlpCtx());
   a.trips++;
+  if(WALK_EVAL) walkEvalArrive(a);
   cameraOnArrive(a, dest);   // 追跡中なら「着いた」を出して、ひと呼吸おいて次へ
   if(!CITY_EVOLVE || !CITY || !dest) return;
   const st=structAt(dest[0], dest[1]);
@@ -13462,7 +13482,10 @@ const UNSTICK_MODE = (process.env.UNSTICK_MODE==='release') ? 'release' : 'steer
 // persona_multi.onnx または必要なDINOv2が無いペルソナは、モデル未配備時にランダム化せず
 // stepAll() で pursuit へ安全フォールバックする。
 //const MOVE_MODE = (process.env.MOVE_MODE==='pursuit') ? 'pursuit' : 'pursuit';
-const MOVE_MODE = 'pursuit';
+// MOVE_MODE=bc だけは受け付ける: pursuit を真似た小さい CNN (data/bc_policy.onnx) で歩く。
+//   モデルが無い/読めないときは policy と同じく pursuit へ落ちる (stepAll の usePursuit)。
+//   ★ policy (DINOv2) は従来どおり選べないまま。既定はいままでと同じ 'pursuit'。
+const MOVE_MODE = process.env.MOVE_MODE==='bc' ? 'bc' : 'pursuit';
 // pursuit の per-tick 分割 (大きいほど**遅い**)。1意思決定ぶんの変位を何 tick に
 // 分けて消化するか。5 だと 0.25セル/tick で、見ている側が目で追うには速すぎた。
 // 8 で 0.625 倍 = 落ち着いて歩く速さになる。**歩行アニメの位相は「実際に進んだ
@@ -13789,7 +13812,9 @@ function stepNavigate(a){
   // pursuit は「にんじん」へ直進しようとするので、間に壁がある先読み点を狙うと
   // 角で引っかかって経路から外れる。見通せる範囲まで手前に寄せる。
   // 学習方策のときは観測(compass)を学習時と変えないため切り詰めない。
-  if(MOVE_MODE==='pursuit' || !hasUsablePolicy(a)){
+  // ★ bc は**切り詰める側**。お手本 (pursuit) を記録したときの compass がこの
+  //   切り詰めた点を指しているので、ここで変えると学習時と観測がズレる。
+  if(MOVE_MODE==='pursuit' || MOVE_MODE==='bc' || !hasUsablePolicy(a)){
     while(ti > a.pathIdx+1 && !lineOfSight(a.x, a.y, a.path[ti][0]+0.5, a.path[ti][1]+0.5)) ti--;
   }
   const [tr,tc]=a.path[ti];
@@ -13814,6 +13839,7 @@ function stepNavigate(a){
   // 障害物の周りを回り続けている住民は毎tick動いているので stall では捕まらない。
   if(a.stall>=REPLAN_STALL || noProgress(a, dlast)){
     a.stall=0; a.bestD=null; a.noProg=0;   // 連続再計画(毎tick BFS)を防ぐ
+    if(WALK_EVAL) _wev.replans++;
     // 引き直しても抜けられない = その行き先に固執しても堂々巡りになる。行き先ごと変える。
     // ただし rally (集合命令) は命令が優先なので諦めず引き直し続ける。
     if((a.replans=(a.replans||0)+1) > MAX_REPLAN && !a.rally){ enterWander(a); return false; }
@@ -14342,6 +14368,251 @@ function unstickAction(a, move, rot){
   return (L<=R) ? 1 : 2;                                          // 近い方の開いた向きへ
 }
 
+// ── 動作スキル (D 層) の模倣学習 ────────────────────────────────────────────
+// 住民の頭の D 層 (歩く・避ける) を、手書きの pursuit から**学習した小さい CNN** に
+// 置き換えるための記録と推論。やり方は behavioral cloning (PilotNet / Donkey Car と同じ):
+//   BC_RECORD=1  … pursuit で歩かせながら「目線の画像 + aux → pursuit が選んだ操作」を
+//                  data/bc/ に書く (src/bc.js)。学習は colab/bc_walk_policy.ipynb
+//   MOVE_MODE=bc … data/bc_policy.onnx で歩く。無ければ pursuit に落ちる
+// DINOv2 (ViT-S/14) の歩行方策は 100 人規模では重くて回らないので、ここが置き換わったら引退させる。
+//
+// ★ **記録と推論で観測を作る関数を 1 つにする (bcObserve)。** 学習側と実行側で世界が
+//   ずれると模倣が壊れる (過去に「通行判定の反転」「木が見える/見えない」で壊した)。
+//   画像は推論時もいったん uint8 に丸めてから /255 するので、学習時と 1 画素も違わない。
+// ★ どちらも観測は**tick の頭でまとめて**作る (bcPrefetch)。記録だけ loop の中で撮ると、
+//   loop で先に動いた住民の位置が 1tick ぶん違う絵になり、推論時の絵とずれる。
+// ★ 既定 (BC_RECORD も MOVE_MODE=bc も無し) では stepAll から bcPrefetch を**呼ばない**。
+//   await を 1 つ増やすだけでもマイクロタスクの順序が変わりうるので、挙動と乱数消費を
+//   一切変えないことを優先する。記録も推論 (argmax) も乱数を引かない。
+const BC_RECORD = process.env.BC_RECORD === '1' && MOVE_MODE === 'pursuit';
+const BC_ON     = BC_RECORD || MOVE_MODE === 'bc';
+const BC_EVERY  = Math.max(1, Math.round(envNum('BC_EVERY', 5)));      // 1 人を何 tick ごとに撮るか
+const BC_MAX    = Math.max(1, Math.round(envNum('BC_MAX', 5000)));     // 上限サンプル数 (ディスク対策)
+const BC_SHARD  = Math.max(50, Math.round(envNum('BC_SHARD', 1000)));  // 1 ファイルの件数
+const BC_DIR    = process.env.BC_DIR ? path.resolve(process.env.BC_DIR) : path.join(__dirname, 'data', 'bc');
+const BC_IMG    = Math.max(16, Math.round(envNum('BC_IMG', 64)));      // 目線画像の一辺
+const BC_STOP   = envNum('BC_STOP', 0.05);    // 速度頭がこれ未満なら「止まっている」とみなす
+// 起動直後は撮らない。湧いた直後の住民は向きがでたらめで、全員がその場で回頭する
+// (実測: 最初の 24tick は 前進0.3% / 右77%)。この偏りを数千件の中に混ぜないため。
+const BC_START  = Math.max(0, Math.round(envNum('BC_START', 200)));
+if(process.env.BC_RECORD==='1' && !BC_RECORD)
+  console.warn('[BC] BC_RECORD は MOVE_MODE=pursuit のときだけ記録する (お手本が pursuit なので)');
+// aux の作り方。buildPersonaMeta に通せる persona meta と同じ鍵で書く (buildAux をそのまま使うため)。
+//   aux_dim=16 = compass3 + visited4 + social2 + obstacle3 + walk4。
+//   walk4 (crowd_left/right, car_ttc, curb_ahead) は naturalWalk が見ているものと同じ信号。
+//   ロジックだけが知っている情報があると、その挙動は模倣で再現できない (walk.js の約束)。
+//   compass は (gx,gy) = stepNavigate が置く経路の先読み点 (pursuit と同じく見通しで切り詰めた点)。
+const BC_AUX_SPEC = Object.freeze({
+  aux_dim:16, visit_radius:5, visit_window_ticks:2000,
+  social_range:8, social_fov_deg:120, social_los_samples:16,
+  obst_ray_max:3.0, obst_step:0.25, obst_off_deg:20, obst_blocks_buildings:false,
+});
+const BC_AUX_LAYOUT = {compass:3, visited:4, social:2, obstacle:3, walk:4};
+// 目線の描き方。persona の DINOv2 方策と**同じレイキャスタ** (renderFPImageCfg) を
+// BC_IMG 四方で直接引く (224 で描いてから縮めるより 12 倍軽い。列ごとのレイなので点サンプルの縮小と同じ)。
+//   floor_cast … 床を描く。歩道と車道の境 (縁石) が絵に出るので「車道の手前で待つ」を学べる
+//   agents     … 他の住民を描く。「人をよける」を aux の数値だけでなく画像からも学べるように
+function bcRenderSpec(){
+  return {w:BC_IMG, h:BC_IMG, fov_deg:60, floor_cast:true, agents:true, ray_max:FP_RAY_MAX,
+          sky_rgb:[...FP_SKY_RGB], floor_rgb:[...FP_FLOOR_RGB]};
+}
+function bcCfgFromSpec(s){
+  return {w:s.w, h:s.h, fov:s.fov_deg*Math.PI/180, floorCast:!!s.floor_cast, agents:!!s.agents,
+          rayMax:s.ray_max||FP_RAY_MAX, rayStep:FP_RAY_STEP, cell:[],
+          sky:s.sky_rgb.map(v=>v/255), floor:s.floor_rgb.map(v=>v/255)};
+}
+// 実際に使う描画と aux。推論時はモデルの meta に書かれたものを正とする (loadBcPolicy)。
+let bcSpec=null, bcCfg=null, bcAuxSpec=BC_AUX_SPEC, bcAuxMeta=null;
+function bcSetup(spec, auxSpec){
+  bcSpec=spec; bcCfg=bcCfgFromSpec(spec);
+  bcAuxSpec=auxSpec; bcAuxMeta=buildPersonaMeta(auxSpec);
+}
+const _bcQ = v => v<=0 ? 0 : v>=1 ? 255 : Math.round(v*255);
+// 1 人ぶんの観測。**記録と推論の両方がここを通る。**
+function bcObserve(a){
+  const W=bcCfg.w, H=bcCfg.h, HW=W*H;
+  const f=renderFPImageCfg(MAP, a, bcCfg, agents);      // CHW [0,1]。共有バッファなのですぐ写す
+  const img=new Uint8Array(HW*3);
+  for(let p=0;p<HW;p++){ img[p*3]=_bcQ(f[p]); img[p*3+1]=_bcQ(f[HW+p]); img[p*3+2]=_bcQ(f[2*HW+p]); }
+  // buildAux は walk 観測を作るついでに a.crowdL などを書き換える (computeWalkAux)。
+  // 観測は「見るだけ」にしたいので、書き換わる 4 つを退避して戻す。
+  const sv0=a.crowdL, sv1=a.crowdR, sv2=a.carTtc, sv3=a.walkTick;
+  const aux=buildAux(a, bcAuxMeta);
+  a.crowdL=sv0; a.crowdR=sv1; a.carTtc=sv2; a.walkTick=sv3;
+  return {img, aux, x:a.x, y:a.y, th:a.th};
+}
+
+// ── 記録 ──
+let _bcRec=null, _bcTexWarned=false;
+const _bcPending=new Map();     // この tick に撮った観測 (住民 → 観測)。ラベルは stepAll が付ける
+const _bcActs=new Map();        // MOVE_MODE=bc: この tick の操作 (住民 → {act, speed})
+function bcInitRecorder(){
+  if(!BC_RECORD) return;
+  bcSetup(bcRenderSpec(), BC_AUX_SPEC);
+  const tag=process.env.BC_TAG || `s${process.env.SIM_SEED||CITY_SEED||0}_${Date.now().toString(36)}`;
+  _bcRec=new BC.Recorder(BC_DIR, {h:bcCfg.h, w:bcCfg.w, auxDim:bcAuxMeta.auxDim,
+    shardSize:BC_SHARD, max:BC_MAX, prefix:tag,
+    meta:{render:bcSpec, aux_spec:bcAuxSpec, aux_layout:BC_AUX_LAYOUT,
+          // 学習した方策を同じ歩幅で動かすための値。stepAll の pursuit 刻みと同じ
+          rot_per_tick:((personaMeta[PERSONA_DEFS[0].id]||{}).rotPerDecision||ROT_PER_DECISION_DEF)/PURSUIT_SUB,
+          pursuit_sub:PURSUIT_SUB, every:BC_EVERY, expert:WALK_NATURAL?'naturalWalk':'pursueAction',
+          world:WORLD.solidBuildings?'ALIGNED':'LEGACY'}});
+  // 早送りの最後は process.exit なので、書きかけの shard はここで必ず書く
+  process.on('exit', ()=>{ try{ _bcRec.flush(); }catch(e){ console.error('[BC] flush:', e.message); } });
+  console.log(`[BC] 記録 ON → ${BC_DIR} (${bcCfg.w}x${bcCfg.h} RGB + aux${bcAuxMeta.auxDim}, `
+    + `${BC_EVERY}tick ごと, 上限 ${BC_MAX}件, お手本=${WALK_NATURAL?'naturalWalk':'pursueAction'})`);
+}
+// stepAll の pursuit 分岐の直後に呼ぶ。th0 からの向きの変化を離散行動に丸めてラベルにする。
+function bcRecordStep(a, ob, action, rot, gait){
+  const dth=Math.atan2(Math.sin(a.th-ob.th), Math.cos(a.th-ob.th));
+  const act=BC.labelFromTurn(dth, rot);
+  if(!_bcRec.add(ob.img, ob.aux, act, {
+    dth_rot:dth/rot,
+    // 前進の速度倍率。自然歩行は「曲がりながら進む」ので、ラベルが回頭でも実際の値を残す
+    speed: action===0 ? (a.walkMul==null?1:a.walkMul) : 0,
+    wait: a.walkWait?1:0, blocked: a.walkWhy==='blocked'?1:0, navigate: a.path?1:0,
+    agent:_bcRec.agentNo(a.aid), tick:stepCount, x:ob.x, y:ob.y, th:ob.th, gait})) return;   // 上限の後
+  const r=_bcRec;
+  if(r.total%1000===0 || r.done){
+    const pc=k=>(r.counts[k]/Math.max(1,r.total)*100).toFixed(1);
+    console.log(`[BC] 記録 ${r.total}/${BC_MAX}  前進${pc(0)}% 左${pc(1)}% 右${pc(2)}%`
+      + (r.done ? ' — 上限に達したので記録を止めます' : ''));
+  }
+}
+
+// ── 推論 ──
+let bcSession=null, bcInImg='image', bcInAux='aux', bcOutLogits=null, bcOutSpeed=null, _bcErrLogged=false;
+async function loadBcPolicy(){
+  if(MOVE_MODE!=='bc') return;
+  const mp=process.env.BC_MODEL ? path.resolve(process.env.BC_MODEL) : path.join(__dirname,'data','bc_policy.onnx');
+  const metaP=mp.replace(/\.onnx$/, '_meta.json');
+  if(!ort || !fs.existsSync(mp)){
+    console.warn(`[BC] ${ort?path.basename(mp)+' が無い':'onnxruntime が無い'} → pursuit で歩きます`);
+    return;
+  }
+  try{
+    const m=fs.existsSync(metaP) ? JSON.parse(fs.readFileSync(metaP,'utf8')) : {};
+    // 描画と aux は**学習データを撮ったときの設定**を使う (ノートブックが index.json から写す)。
+    // meta が無い古いモデルだけ既定値で動かす。
+    bcSetup(m.render||bcRenderSpec(), m.aux_spec||BC_AUX_SPEC);
+    if(!m.render) console.warn('[BC] meta に render が無い → 既定の描画で推論 (学習時とずれていないか確かめること)');
+    const sess=await ort.InferenceSession.create(mp, ORT_OPTS);
+    const ins=sess.inputNames, outs=sess.outputNames;
+    bcInImg=ins.find(n=>/im/i.test(n))||ins[0];
+    bcInAux=ins.find(n=>/aux/i.test(n))||ins[1];
+    bcOutLogits=outs.find(n=>/logit/i.test(n))||outs[0];
+    bcOutSpeed=outs.find(n=>/speed/i.test(n))||null;    // 速度頭は任意 (無ければ常に全速)
+    const H=bcCfg.h, W=bcCfg.w, A=bcAuxMeta.auxDim;
+    await sess.run({[bcInImg]:new ort.Tensor('float32', new Float32Array(3*H*W), [1,3,H,W]),
+                    [bcInAux]:new ort.Tensor('float32', new Float32Array(A), [1,A])});
+    bcSession=sess;
+    console.log(`[BC] ${path.basename(mp)} OK  in=${bcInImg}(3x${H}x${W}),${bcInAux}(${A})  `
+      + `out=${bcOutLogits}${bcOutSpeed?','+bcOutSpeed:''}  ${m.dummy?'(★ 配線確認用のモデル)':''}`);
+  }catch(e){
+    console.warn('[BC] 読み込み失敗 → pursuit で歩きます:', e.message);
+    bcSession=null;
+  }
+}
+
+// tick の頭で、記録する人 / 推論する人の観測をまとめて作る。推論は 1 回の run で全員ぶん。
+async function bcPrefetch(){
+  _bcPending.clear(); _bcActs.clear();
+  let rec = !!_bcRec && !_bcRec.done && stepCount>=BC_START;
+  if(rec && !rcTexReady){
+    // テクスチャ無しだと壁も木も描かれない (空と地面だけの絵) ので撮っても無駄
+    if(!_bcTexWarned){ console.warn('[BC] レイキャスタのテクスチャが無い → 記録しません'); _bcTexWarned=true; }
+    rec=false;
+  }
+  const inf = MOVE_MODE==='bc' && !!bcSession;
+  if(!rec && !inf) return;
+  const batch=[];
+  for(let i=0;i<agents.length;i++){
+    const a=agents[i];
+    if(a.atDoor || MW.isIndoors(a)) continue;           // この tick は歩かない人
+    if(rec){
+      // 人ごとに位相をずらして撮る (同じ tick に全員を撮ると 1 枚ごとの負荷が偏る)
+      if((i+stepCount)%BC_EVERY===0) _bcPending.set(a, bcObserve(a));
+    }else batch.push([a, bcObserve(a)]);
+  }
+  if(!batch.length) return;
+  const N=batch.length, H=bcCfg.h, W=bcCfg.w, HW=H*W, A=bcAuxMeta.auxDim;
+  const im=new Float32Array(N*3*HW), ax=new Float32Array(N*A);
+  for(let n=0;n<N;n++){
+    const g=batch[n][1].img, o=n*3*HW;
+    for(let p=0;p<HW;p++){ im[o+p]=g[p*3]/255; im[o+HW+p]=g[p*3+1]/255; im[o+2*HW+p]=g[p*3+2]/255; }
+    ax.set(batch[n][1].aux, n*A);
+  }
+  try{
+    const out=await bcSession.run({[bcInImg]:new ort.Tensor('float32', im, [N,3,H,W]),
+                                   [bcInAux]:new ort.Tensor('float32', ax, [N,A])});
+    const lg=out[bcOutLogits].data, sp=bcOutSpeed?out[bcOutSpeed].data:null;
+    for(let n=0;n<N;n++){
+      // argmax。sampleLogits と違って乱数を引かないので、同じ種の pursuit と並べたときに
+      // 歩き方以外の乱数 (欲求・社交・事件) の流れが揃う (tools/bc-eval.js の前提)
+      const l0=lg[n*3], l1=lg[n*3+1], l2=lg[n*3+2];
+      const act = (l0>=l1 && l0>=l2) ? 0 : (l1>=l2 ? 1 : 2);
+      const speed = sp ? Math.max(0, Math.min(1, sp[n])) : null;
+      _bcActs.set(batch[n][0], {act, speed, carTtc:batch[n][1].aux[14]});
+    }
+  }catch(e){
+    if(!_bcErrLogged){ console.warn('[BC] 推論失敗 → pursuit へ戻します:', e.message); _bcErrLogged=true; }
+    bcSession=null; _bcActs.clear();
+  }
+}
+
+// ── 歩き方の比較 (WALK_EVAL=1、tools/bc-eval.js が読む) ──────────────────────
+// 到着率・到着までの時間・立ち往生・人や車との接触を数える。**数えるだけ**で
+// 住民の状態にも乱数にも触らない (近傍は neighborsClosest = 乱数を引かない入口)。
+const WALK_EVAL = process.env.WALK_EVAL === '1';
+const WALK_EVAL_R   = envNum('WALK_EVAL_R', 0.3);     // 人どうしがこれより近い = 接触
+const WALK_EVAL_CAR = envNum('WALK_EVAL_CAR', 0.5);   // 車の中心からこれ以内 = 接触
+const _wev={ticks:0, walking:0, stalled:0, dist:0, started:0, arrived:0, tripT:[],
+            replans:0, unstick:0, sampWalk:0, personContacts:0, carContacts:0, viols0:null};
+const _wevNear=[];
+function walkEvalTick(){
+  _wev.ticks++;
+  if(_wev.viols0==null) _wev.viols0=agents.reduce((s,a)=>s+(a.viols||0),0);   // 復元した街の分は数えない
+  const sample = (_wev.ticks%5)===0;                   // 接触は 5tick ごと (毎 tick は重い)
+  for(const a of agents){
+    if(MW.isIndoors(a) || a.atDoor || a.mode==='hold' || (a.talk && a.talk.until>simNow())
+       || (ptActive(a) && !a.pastime.walk)){ a._evx=null; continue; }
+    _wev.walking++;
+    if(a.stall>=UNSTICK_STALL) _wev.stalled++;
+    if(a._evx!=null) _wev.dist+=Math.hypot(a.x-a._evx, a.y-a._evy);
+    a._evx=a.x; a._evy=a.y;
+    // 新しい行き先 = 1 回の移動の始まり
+    const key=a.navDest ? a.navDest[0]+','+a.navDest[1] : null;
+    if(key && key!==a._evKey){ a._evKey=key; a._evT0=stepCount; _wev.started++; }
+    if(!sample) continue;
+    _wev.sampWalk++;
+    SOC.neighborsClosest(SOC_STATE, a, _wevNear, 4, WALK_EVAL_R);
+    for(const o of _wevNear) if(a.aid<o.aid && !MW.isIndoors(o)) _wev.personContacts++;
+    for(const c of cars) if(Math.abs(c.x-a.x)<WALK_EVAL_CAR && Math.abs(c.y-a.y)<WALK_EVAL_CAR
+                            && Math.hypot(c.x-a.x, c.y-a.y)<WALK_EVAL_CAR){ _wev.carContacts++; break; }
+  }
+}
+function walkEvalArrive(a){
+  if(a._evT0==null) return;                            // 同じ到着の 2 回目 (onArrive は 2 度呼ばれることがある)
+  _wev.tripT.push(stepCount-a._evT0); _wev.arrived++;
+  a._evT0=null; a._evKey=null;
+}
+function walkEvalReport(){
+  const t=[..._wev.tripT].sort((x,y)=>x-y), q=p=>t.length?t[Math.min(t.length-1,Math.floor(p*t.length))]:null;
+  const viols=agents.reduce((s,a)=>s+(a.viols||0),0);
+  console.log('[WalkEvalJSON] '+JSON.stringify({
+    mode:MOVE_MODE, bc:!!bcSession, natural:WALK_NATURAL, ticks:_wev.ticks, pop:agents.length,
+    started:_wev.started, arrived:_wev.arrived,
+    arriveRate:+(_wev.arrived/Math.max(1,_wev.started)).toFixed(3),
+    tripMean:t.length?+(t.reduce((s,v)=>s+v,0)/t.length).toFixed(1):null, tripP50:q(0.5), tripP90:q(0.9),
+    stallPct:+(_wev.stalled/Math.max(1,_wev.walking)*100).toFixed(2),
+    speed:+(_wev.dist/Math.max(1,_wev.walking)).toFixed(4),            // セル/tick (歩いている人の平均)
+    replans:_wev.replans, unstick:_wev.unstick, viols:viols-(_wev.viols0||0),
+    // 接触は「100 人・1 回の見回りあたり」。人数や長さの違う run と並べられるように
+    personContacts:+(_wev.personContacts/Math.max(1,_wev.sampWalk)*100).toFixed(2),
+    carContacts:+(_wev.carContacts/Math.max(1,_wev.sampWalk)*100).toFixed(2),
+  }));
+}
+
 async function stepAll(){
   if(paused || !scene) return;   // ★ scene null ガード
   stepCount++;
@@ -14355,6 +14626,7 @@ async function stepAll(){
   // (WALK.separation) と同じ頻度にする。
   stepDeclump();
   await prefetchAllActions(MAP, agents);
+  if(BC_ON) await bcPrefetch();       // D 層の模倣学習: 記録する人の観測 / MOVE_MODE=bc の推論
   await prefetchHlpScores();          // ハイポリシーのスコア (視覚なし・小さいMLP)
   for(let i=0;i<agents.length;i++){
     const a=agents[i];
@@ -14409,18 +14681,32 @@ async function stepAll(){
     // 「1意思決定=学習時と同じ変位(前進2.5セル/旋回40°)」が保たれ、推論の狭間でのオーバーシュート/嵌りを防ぐ。
     let move=((meta&&meta.fwdPerDecision)||FWD_PER_DECISION_DEF)/INFER_EVERY;
     let rot =((meta&&meta.rotPerDecision)||ROT_PER_DECISION_DEF)/INFER_EVERY;
-    const usePursuit = MOVE_MODE==='pursuit' || !hasUsablePolicy(a);
-    if(usePursuit){   // 毎tick再計算なので大きめステップで機敏に (policyの÷INFER_EVERYは不要)
+    // MOVE_MODE=bc: この tick の操作が出ていればそれで歩く。出ていない人 (モデル無し・
+    // 推論失敗・tick の途中で外に出た人) は pursuit で歩かせる (policy の未配備と同じ扱い)。
+    const bcOut = MOVE_MODE==='bc' ? _bcActs.get(a) : undefined;
+    const usePursuit = MOVE_MODE==='pursuit' || (MOVE_MODE==='bc' ? !bcOut : !hasUsablePolicy(a));
+    // bc は pursuit を毎 tick 真似たものなので、歩幅も pursuit と同じ刻み・同じ個人差にする
+    if(usePursuit || bcOut){   // 毎tick再計算なので大きめステップで機敏に (policyの÷INFER_EVERYは不要)
       const sub=PURSUIT_SUB;
       move=((meta&&meta.fwdPerDecision)||FWD_PER_DECISION_DEF)/sub;
       rot =((meta&&meta.rotPerDecision)||ROT_PER_DECISION_DEF)/sub;
     }
     a.walkMul=1;
     a.walkWait=false;
-    const gait=usePursuit ? walkPaceNow(a) : 1;
+    const gait=(usePursuit || bcOut) ? walkPaceNow(a) : 1;
     if(usePursuit){
       action = WALK_NATURAL ? naturalWalk(a, move*gait, rot) // 人をよけ、車を待ち、曲がりながら歩く
                             : pursueAction(a, move, rot);  // 従来の決定論追従
+    }else if(bcOut){
+      action=bcOut.act;                                    // 学習した D 層 (そのまま/左/右)
+      // 速度頭があるときだけ緩める・止まる (無ければ常に全速)。止まっているのが車の手前 (car_ttc<1) なら
+      // naturalWalk の「待つ」と同じく詰まりに数えない。何も無いのに止まったら数える
+      // (数えないと、間違って止まり続ける方策が経路の引き直しにも救出にも拾われない)。
+      if(bcOut.speed!=null){
+        a.walkMul=bcOut.speed;
+        a.walkWait=bcOut.speed<BC_STOP && bcOut.carTtc<1;
+      }
+      a.walkWhy = action!==0 ? 'turn' : a.walkWait ? 'car' : 'go';   // /walkstat が読む
     }else{
       action=selectAction(a);                              // 学習方策
       if(a.stall>=UNSTICK_STALL){                          // 詰まり救出 (policyモードのみ)
@@ -14430,7 +14716,15 @@ async function stepAll(){
     }
     if(action===1)a.th-=rot;else if(action===2)a.th+=rot;
     a.th=(a.th+Math.PI*2)%(Math.PI*2);
-    if(action===0){
+    // ★ bc は**どの行動でも進む** (曲がりながら歩く)。お手本の自然歩行がそう動くため。
+    //   その場で回頭させると真似た住民がほとんど前へ進まない (src/bc.js の「運動学」)。
+    //   止まるのは速度頭が 0 を出したとき (全方位ふさがり・車待ち) だけ。
+    // 記録: tick の頭で撮った観測に、pursuit がいま決めた向きの変化をラベルとして付ける
+    if(BC_RECORD && usePursuit && _bcPending.size){
+      const ob=_bcPending.get(a);
+      if(ob) bcRecordStep(a, ob, action, rot, gait);
+    }
+    if(action===0 || bcOut){
       // 自然歩行のときは速度倍率が乗る (詰まったら緩め、縁石では 0 になる)
       const mv=move*gait*(a.walkMul==null?1:a.walkMul);
       const nx=Math.max(0.01,Math.min(GRID-0.01,a.x+Math.cos(a.th)*mv));
@@ -18864,6 +19158,7 @@ function stepUnstickWatch(){
       a.x=nr+0.5; a.y=nc+0.5;
       a.path=null; a.pathIdx=0; a.stall=0;
       enterWander(a);
+      if(WALK_EVAL) _wev.unstick++;
       if(CHAT_LOG) console.log(`[Unstick] ${a.name} を (${r},${c}) → (${nr},${nc}) へ寄せました`);
       break;
     }
@@ -19030,6 +19325,9 @@ async function fastRun(){
   for(let i=0;i<total;i++){
     await stepAll();
     _simTicks++;
+    if(WALK_EVAL) walkEvalTick();
+    // BC の記録が上限に達したら、それ以上回しても何も増えないので切り上げる
+    if(_bcRec && _bcRec.done){ console.log(`[BC] 記録が上限に達したので ${i+1}tick で早送りを打ち切ります`); break; }
     if(++acc>=perSec){
       acc=0;
       stepOneSecond();
@@ -19051,6 +19349,7 @@ async function fastRun(){
     }
   }
   fastReport(gameDay(), t0);
+  if(WALK_EVAL) walkEvalReport();     // tools/bc-eval.js が拾う 1 行
   // 掃引 (tools/agglo-sweep.js) が拾う 1 行。**人が読む行とは別に出す** —
   // ログの書式を変えたときに集計側が黙って壊れるのを避けるため。
   const S=spatialStats();
@@ -19473,6 +19772,8 @@ function startLoops(){
   console.log('[Init] loading ONNX sessions...');
   await loadOnnxSessions();
   logMoveCadence();
+  await loadBcPolicy();          // MOVE_MODE=bc のときだけ (無ければ pursuit)
+  bcInitRecorder();              // BC_RECORD=1 のときだけ
   await loadHlpSession();        // 学習したハイポリシー (HLP_NET=1 のときだけ)
   hlpAttach();                   // HLP/LLP に世界と乱数を渡す
 

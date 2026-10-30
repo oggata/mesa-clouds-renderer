@@ -162,3 +162,6 @@ data/music_playlist.txt
 # Python のキャッシュ (roads.py を import すると出る)
 __pycache__/
 *.pyc
+
+# 模倣学習 (BC_RECORD=1) で集めた目線画像とラベル。数千件で数十MBになるのでコミットしない
+data/bc/
