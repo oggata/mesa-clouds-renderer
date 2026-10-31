@@ -337,6 +337,7 @@ const TASTE = require('./src/taste.js');
 // ラベルの落とし方と .npy の読み書きはここ (ツールと共用するため server.js の外に置く)。
 const BC = require('./src/bc.js');
 const BPOL = require('./src/bpol.js');
+const TRACE = require('./src/trace.js');
 const TECH_ON = process.env.TECH !== '0' && process.env.CITY_EVOLVE !== '0';
 const { OTHER, ROAD, BUILDING, TREE } = MW;
 // 道路のクラス分け・オートタイルのマスク・アトラスの UV。
@@ -14597,6 +14598,45 @@ function bcRenderSpec(){
   return {w:BC_IMG, h:BC_IMG, fov_deg:60, floor_cast:true, agents:true, ray_max:FP_RAY_MAX,
           sky_rgb:[...FP_SKY_RGB], floor_rgb:[...FP_FLOOR_RGB]};
 }
+// ── 動きの記録 (src/trace.js) ─────────────────────────────────────────────
+// 説明資料の俯瞰図・GIF を作るための素材。TRACE_FILE を付けたときだけ。乱数は引かない。
+//   TRACE_N=40          … 記録する住民の数 (agents の先頭から)
+//   TRACE_DAY=1 / TRACE_H0=7 / TRACE_H1=10 … 位置と経路を書く窓 (起動から何日目の何時〜何時)
+//   TRACE_EVERY=1       … 位置を何 tick おきに書くか
+//   TRACE_FPV=0 / TRACE_FPV_MAX=300 … 目線を記録する住民 (先頭からの番号) と枚数。-1 で記録しない
+const TRACE_FILE = process.env.TRACE_FILE ? path.resolve(process.env.TRACE_FILE) : null;
+let _trace=null, _traceHead=false;
+function traceTick(){
+  if(!_trace){
+    _trace=TRACE.create(TRACE_FILE, {n:envNum('TRACE_N',40), every:Math.max(1,envNum('TRACE_EVERY',1)),
+      fpvAgent:envNum('TRACE_FPV',0), fpvMax:envNum('TRACE_FPV_MAX',300)});
+    console.log(`[Trace] ${TRACE_FILE} に記録する`);
+  }
+  const d=gameDay()-(CITY?CITY.dayBase:0), h=gameHour();
+  const inWin = d===envNum('TRACE_DAY',1) && h>=envNum('TRACE_H0',7) && h<envNum('TRACE_H1',10);
+  if(inWin && !_traceHead){
+    _traceHead=true;
+    TRACE.header(_trace, {grid:GRID, map:MAP.map(row=>Array.from(row)),
+      roadClass:CITY&&CITY.roadClass?Array.from(CITY.roadClass):null,
+      structs:(CITY?CITY.structs:[]).filter(st=>st.state==='open').map(st=>[st.r,st.c,st.fp,st.typeIdx]),
+      types:BLDG_TYPES.map(b=>b.name), moveMode:MOVE_MODE, bMode:B_MODE||'vec',
+      lookahead:LOOKAHEAD, costRoad:COST_ROAD, costOffroad:COST_OFFROAD, costBldg:COST_BLDG,
+      solidBuildings:!!WORLD.solidBuildings});
+  }
+  const fcfg = bcCfg || bcCfgFromSpec(bcRenderSpec());
+  TRACE.tick(_trace, {k:stepCount, h, d, agents, inWin,
+    indoors:a=>MW.isIndoors(a),
+    vecKey:a=>a.lastVecKey||null,
+    vecKind:a=>a._vec&&a._vec.best?a._vec.best.kind:null,
+    vecType:a=>a._vec&&a._vec.best?a._vec.best.typeName:null,
+    act:a=>{ const o=_bcActs.get(a); return o?{act:o.act, speed:o.speed, turn:o.turn}:null; },
+    fpv:a=>{
+      const f=renderFPImageCfg(MAP, a, fcfg, agents), HW=fcfg.w*fcfg.h, img=new Uint8Array(HW*3);
+      for(let p=0;p<HW;p++){ img[p*3]=_bcQ(f[p]); img[p*3+1]=_bcQ(f[HW+p]); img[p*3+2]=_bcQ(f[2*HW+p]); }
+      return img;
+    }});
+}
+function traceClose(){ if(_trace) console.log(`[Trace] ${TRACE.close(_trace)} 行`); _trace=null; }
 function bcCfgFromSpec(s){
   return {w:s.w, h:s.h, fov:s.fov_deg*Math.PI/180, floorCast:!!s.floor_cast, agents:!!s.agents,
           rayMax:s.ray_max||FP_RAY_MAX, rayStep:FP_RAY_STEP, cell:[],
@@ -15086,7 +15126,7 @@ async function stepAll(){
           else if(MAP[r][c]===ROAD) CITY.roadUse[r*GRID+c]++;   // 道の通行量 (廃道判定に使う)
         }
         addTrail(scene,a);
-      }else{ a.viols++; if(WALK_EVAL && bcOut) walkEvalViol(a, pth, rot); }
+      }else{ a.viols++; if(WALK_EVAL && bcOut) walkEvalViol(a, pth, rot); if(_trace) TRACE.viol(_trace, stepCount, agents.indexOf(a), a); }
     }
     // 訪問メモリ (aux の visited セクタ率が参照。学習側と同じく毎tick現在セルを記録)
     if(a.visMem) a.visMem.set(Math.floor(a.x)+','+Math.floor(a.y), stepCount);
@@ -15154,6 +15194,7 @@ async function stepAll(){
       }
     }
   }
+  if(TRACE_FILE) traceTick();          // 説明資料の図と GIF の素材 (TRACE_FILE=… のときだけ)
 }
 
 // 街を Day 1 に戻す。**呼び口は3つあるが実装はここ1つ**
@@ -19697,6 +19738,7 @@ async function fastRun(){
   fastReport(gameDay(), t0);
   if(WALK_EVAL) walkEvalReport();     // tools/bc-eval.js が拾う 1 行
   bpolReport();                       // B_MODE=net のときだけ (tools/b-eval.js が拾う)
+  traceClose();                       // TRACE_FILE=… のときだけ
   // 掃引 (tools/agglo-sweep.js) が拾う 1 行。**人が読む行とは別に出す** —
   // ログの書式を変えたときに集計側が黙って壊れるのを避けるため。
   const S=spatialStats();
