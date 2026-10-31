@@ -8408,12 +8408,50 @@ function vecDecide(a){
   let m=VEC.match(d, cands, vopt);
   if(B_ON) m=bpolDecide(a, din, d, cands, vopt, m);   // B 層の方策: 記録 / 学んだ網で選び直す
   m.desire=Float32Array.from(d);
+  if(VEC_WHY) a._vecWhy=vecWhy(a, d, cands, vopt, m);
   m.need=VEC.needOf(m, vecIsNight());
   m.unmetCh=VEC.unmetChannel(d, cands);
   a._vec=m; a._vecAt=_simTicks;
   // 叶わなかった欲求を記録する (街の需要と起業の種)
   if(CITY && !MW.isIndoors(a) && VEC.isUnmet(m)) vecNoteUnmet(a, m);
   return m;
+}
+// ── 選択の決め手 (TRACE_FILE のときだけ。tools/trace_viz/b_town.py が読む) ──
+//   VEC.match の点を項ごとに分け、「その項が無かったら別の所へ行ったか」を項ごとに数える。
+//     fit   … 欲求 × その場所で満たせるもの (Σ w·D·A)       trav … 移動の手間 (距離 × 疲れ)
+//     thr   … 値段 (倹約家ほど効く)                         pref … 行きつけ (VEC_FAM × prefOf)
+//     taste … 見た目の好み (fam − pref)                     jit  … 人と日による揺らぎ
+//     stick … いま向かっている所を続ける上乗せ
+//     agglo … pref のうち集積の利益 (ホテリング) の分の**見積り**。prefOf は来店の評価
+//             (近さ + 集積 − 混雑) の移動平均なので、集積の分は「行ったことのある店なら
+//             VEC_FAM × aggloBonus まで入っている」とみなす (収束していれば正確、上限の見積り)
+// ★ 読むだけ。乱数も住民の状態も触らない (_vecWhy の印だけ)。cands の _s は VEC.match が付けたもの
+const VEC_WHY = !!process.env.TRACE_FILE && process.env.TRACE_WHY !== '0';
+const _WHY_TERMS=['trav','thr','pref','taste','agglo','jit','stick'];
+function vecWhy(a, d, cands, vopt, m){
+  if(!m.best || !cands.length) return null;
+  const T=new Map();
+  for(const k of cands){
+    let fit=0; for(let c=0;c<VEC.NC;c++) fit+=VEC.CH[c].w*d[c]*k.A[c];
+    const trav=-VEC.TRAVEL_W*k.dist*(0.6+(vopt.fatigue||0));
+    const stick=k.key===vopt.current ? VEC.STICK : 0, jit=k.jit||0, fam=k.fam||0;
+    const pref=k.kind==='place' ? VEC_FAM*prefOf(a, k.key) : 0;
+    let agglo=0;
+    if(k.kind==='place' && a.pref && a.pref[k.key]){ try{ agglo=VEC_FAM*aggloBonus(k.r, k.c); }catch(e){} }
+    T.set(k, {fit, trav, thr:k._s-fit-trav-fam-jit-stick, pref, taste:fam-pref, agglo, jit, stick});
+  }
+  const argmax=drop=>{ let b=null, bs=-Infinity; for(const k of cands){ const v=k._s-(drop?T.get(k)[drop]:0); if(v>bs){bs=v;b=k;} } return b; };
+  let s2=null, v2=-Infinity;
+  for(const k of cands) if(k!==m.best && k._s>v2){ v2=k._s; s2=k; }
+  const r3=v=>Math.round(v*1000)/1000, tb=T.get(m.best);
+  const [c1]=VEC.topChannels(m.contrib);
+  return {dest:[m.best.r, m.best.c], ch:c1>=0?VEC.CH[c1].id:null, n:cands.length,
+    s:r3(m.score), margin:s2?r3(m.score-v2):null, alt:s2?(s2.kind==='place'?s2.typeName:s2.kind):null,
+    t:Object.fromEntries(Object.entries(tb).map(([k,v])=>[k, r3(v)])),
+    flip:_WHY_TERMS.filter(x=>argmax(x)!==m.best),
+    // その項が無ければ行っていた先 (同じ種類の別の店に変わっただけか、行く種類ごと変わったか)
+    flipTo:Object.fromEntries(_WHY_TERMS.map(x=>[x, argmax(x)]).filter(([,k])=>k!==m.best)
+      .map(([x,k])=>[x, k.kind==='place' ? k.typeName : k.kind]))};
 }
 function vecKey(m){ return m && m.best ? m.best.key : 'none'; }
 function vecPlaceName(m, ja){
@@ -14653,6 +14691,29 @@ function traceTick(){
     vecKey:a=>a.lastVecKey||null,
     vecKind:a=>a._vec&&a._vec.best?a._vec.best.kind:null,
     vecType:a=>a._vec&&a._vec.best?a._vec.best.typeName:null,
+    vecWhy:a=>a._vecWhy||null,
+    who:a=>({name:a.name, traits:Array.from(traitsOf(a), v=>Math.round(v*100)/100), home:a.home||null,
+             work:a.work||null, school:a.school||null, age:(a.def&&a.def.age)||null}),
+    // いま実際に居る所 (lastVecKey は「最後に選んだ行き先」で、寝に帰る・閉店で出る等では書き換わらない)
+    //   H 自宅 / W 職場・学校 / P:型名 そのほかの建物 / O 屋外 (歩いている・玄関)
+    loc:a=>{
+      if(!MW.isIndoors(a)){
+        // 公園・広場は屋外で過ごす (vecHereA と同じ見分け方)。歩いているのとは分ける
+        if(a.mode==='hold' && a.linger && a.navDest){
+          const st=structAt(a.navDest[0], a.navDest[1]);
+          if(st) return 'P:'+BLDG_TYPES[st.typeIdx].name;
+        }
+        return 'O';
+      }
+      const [r,c]=a.indoors;
+      if(a.home && r===a.home[0] && c===a.home[1]) return 'H';
+      const w=a.school||a.work;
+      if(w && r===w[0] && c===w[1]) return 'W';
+      const st=structAt(r,c);
+      return st ? 'P:'+BLDG_TYPES[st.typeIdx].name : 'P:?';
+    },
+    day:()=>({pop:agents.length, shops:(CITY?CITY.structs:[]).filter(st=>st.state==='open')
+      .map(st=>[st.r, st.c, st.typeIdx, st.visits||0, st.born!=null?st.born:null])}),
     act:a=>{ const o=_bcActs.get(a); return o?{act:o.act, speed:o.speed, turn:o.turn}:null; },
     fpv:a=>{
       const f=renderFPImageCfg(MAP, a, fcfg, agents), HW=fcfg.w*fcfg.h, img=new Uint8Array(HW*3);

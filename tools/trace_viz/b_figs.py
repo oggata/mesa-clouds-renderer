@@ -26,11 +26,10 @@ def group(o):
 
 def timeline(rows):
     """住民 (aid) ごとに [(開始, 終了, 群)]。時間は 起動からの日 + 時/24"""
-    dec = [o for o in rows if o['t'] == 'dec']
-    d0 = min(o['d'] for o in dec)
+    dec = vc.clock([o for o in rows if o['t'] == 'dec'])   # d は朝に繰り上がるので通しの時刻で並べる
     ev = {}
     for o in dec:
-        ev.setdefault(o['aid'], []).append((o['d'] - d0 + o['h'] / 24, group(o)))
+        ev.setdefault(o['aid'], []).append((o['T'], group(o)))
     out = {}
     for i, e in ev.items():
         out[i] = [(t, e[j + 1][0] if j + 1 < len(e) else DAYS, g) for j, (t, g) in enumerate(e)]

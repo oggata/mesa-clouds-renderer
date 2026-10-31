@@ -118,3 +118,16 @@ def plan(head, s, g, astar=True, trace=None):
 
 def path_cost(head, path):
     return sum(step_cost(head, r, c) for r, c in path[1:])
+
+
+def clock(rows):
+    """trace の行 (時刻順) に、起動からの通しの時刻 T (日、0 時起点) を付ける。
+    ★ d (街の日) は 0 時ではなく朝 (5 時ごろ) に繰り上がるので、d + h/24 で並べると
+      深夜の行が 1 日前に置かれる。h が 12 時間以上戻ったら日をまたいだとみなして数える"""
+    wraps, last = 0, None
+    for o in rows:
+        if 'h' not in o: continue
+        if last is not None and o['h'] < last - 12: wraps += 1
+        last = o['h']; o['T'] = wraps + o['h'] / 24
+    return rows
+
