@@ -14492,6 +14492,21 @@ function naturalWalkPlan(a, move, rot){
   if(sk && sk.cap<1) r.speed=Math.min(r.speed, sk.cap);   // 急がない (運ぶ・散歩)
   return r;
 }
+// 安全層 (BC_SHIELD): 方策の一歩が壁に掛かったとき、壁沿いに滑れる向きを返す (無ければ null)。
+//   回る側は方策が曲がった側。まっすぐを選んでいたら先読み点の側 (= お手本の dth の符号)。
+//   刻みと上限はお手本 (walk.js の 6) と同じ rot/2 刻みで rot×pivotRate まで。反対側は見ない
+//   (お手本も見ない。反対側へ逃がすと、壁の角で左右に振れて抜けられなくなる)。
+function bcShieldSlide(a, action, mv, rot){
+  const sg = action===1 ? -1 : action===2 ? 1
+           : (Math.sign(Math.atan2(Math.sin(Math.atan2(a.gy-a.y, a.gx-a.x)-a.th), Math.cos(Math.atan2(a.gy-a.y, a.gx-a.x)-a.th)))||1);
+  const lim=rot*WALK_CFG.pivotRate;
+  for(let t=rot*0.5; t<=lim+1e-9; t+=rot*0.5){
+    const h=a.th+sg*t;
+    if(passableToward(a.x, a.y, h, mv)){ if(WALK_EVAL) _wev.shield.slid++; return h; }
+  }
+  if(WALK_EVAL) _wev.shield.held++;
+  return null;
+}
 function naturalWalk(a, move, rot){
   const r=naturalWalkPlan(a, move, rot);
   a.th=(r.th+Math.PI*2)%(Math.PI*2);
@@ -14574,6 +14589,15 @@ const BC_STOP   = envNum('BC_STOP', 0.05);    // 速度頭がこれ未満なら�
 //     0 → 立ち往生 5.9 / 5.5%  救出 233 / 210   2 → 2.1 / 2.8%  67 / 97
 //     4 → 1.4 / 1.6%  42 / 45                    ∞ → 0.9 / 0.9%  19 / 37 (引き直しも最少、到着率も同等以上)
 const BC_PIVOT_KEEP = envNum('BC_PIVOT_KEEP', Infinity);
+// 安全層 (shield)。方策の一歩が壁 (通れないセル) に掛かるときだけ、お手本 (walk.js の 6) と同じ
+// 「壁沿いに rot/2 刻みで pivotRate 倍まで余分に曲がって滑る」を試し、通れた向きで歩く。通れる向きが
+// 無ければ今までどおりその一歩は取り消し (壁への踏み出しに数える)。
+//   ★ 壁への踏み出しの 99.6% は建物・木のすぐ隣で、6 割は「お手本なら壁沿いに滑っていた」所
+//     (TRACE_FILE + tools/trace_viz の d_viol)。64×64 の目線で壁との 0.1 セルの差を当てさせるより、
+//     実機のロボットの低レベル安全層と同じく地図で最後の一歩だけ確かめる方が素直。
+//   ★ 介入は _wev.shield に別に数える (WALK_EVAL)。**方策の実力はこちらで見る** (壁への踏み出しが
+//     減ったのは安全層のおかげで、方策が上手くなったわけではない)。乱数は引かない。MOVE_MODE=bc のときだけ効く
+const BC_SHIELD = process.env.BC_SHIELD === '1';
 // 起動直後は撮らない。湧いた直後の住民は向きがでたらめで、全員がその場で回頭する
 // (実測: 最初の 24tick は 前進0.3% / 右77%)。この偏りを数千件の中に混ぜないため。
 const BC_START  = Math.max(0, Math.round(envNum('BC_START', 200)));
@@ -14863,7 +14887,7 @@ const _wev={ticks:0, walking:0, stalled:0, dist:0, started:0, arrived:0, tripT:[
             replans:0, unstick:0, sampWalk:0, personContacts:0, carContacts:0, viols0:null,
             onRoad:0, sidewalk:0, crosswalk:0, roadway:0, roadwayXing:0, pivot:0, pivotFlip:0,
             violWhy:{stop:0, slide:0, same:0}, violAfterStop:0, violFront:{bldg:0, tree:0, other:0}, violBc:0,
-            bySkill:{}};
+            bySkill:{}, shield:{slid:0, held:0}};
 let _wevPlan=null;
 // bc で歩いた人が壁へ踏み出した (通れなかった) とき、同じ場面のお手本の答えで分ける。
 //   stop  … お手本なら足を止めて向き直っていた (止まる判定の取りこぼし)
@@ -14955,6 +14979,8 @@ function walkEvalReport(){
     replans:_wev.replans, unstick:_wev.unstick, viols:viols-(_wev.viols0||0),
     // bc の壁への踏み出しを、同じ場面のお手本の答えで分けたもの (bc のときだけ)
     violBc:_wev.violBc, violWhy:_wev.violWhy, violAfterStop:_wev.violAfterStop, violFront:_wev.violFront,
+    // 安全層 (BC_SHIELD) が方策の一歩を滑らせた回数 / 滑れずに取り消した回数 (= viols に入る)
+    shield:_wev.shield,
     // 接触は「100 人・1 回の見回りあたり」。人数や長さの違う run と並べられるように
     personContacts:+(_wev.personContacts/Math.max(1,_wev.sampWalk)*100).toFixed(2),
     carContacts:+(_wev.carContacts/Math.max(1,_wev.sampWalk)*100).toFixed(2),
@@ -15045,6 +15071,7 @@ async function stepAll(){
     a.walkMul=1;
     a.walkWait=false;
     a.walkPivot=false;
+    let bcRot0=rot;                                        // 安全層 (BC_SHIELD) が滑る刻みの基準 (曲がる量を掛ける前)
     const gait=(usePursuit || bcOut) ? walkPaceNow(a) : 1;
     if(usePursuit){
       action = WALK_NATURAL ? naturalWalk(a, move*gait, rot) // 人をよけ、車を待ち、曲がりながら歩く
@@ -15080,6 +15107,7 @@ async function stepAll(){
       //   お手本は速度 = 向きのずれから決まる align で、回頭は rot×(turnRate〜pivotRate)。
       //   回頭を rot 固定にすると、止まって向き直る場面 (歩行 tick の 2〜3 割) が 4 倍遅くなる。
       //   曲がる量の頭があればそちらを使う (壁沿いに滑るときは歩きながら大きく曲がるので、速さからは決まらない)
+      bcRot0=rot;
       if(bcOut.turn!=null && action!==0) rot*=bcOut.turn;
       else if(bcOut.speed!=null)
         rot*=WALK_CFG.turnRate + (WALK_CFG.pivotRate-WALK_CFG.turnRate)*(1-bcOut.speed);
@@ -15104,15 +15132,25 @@ async function stepAll(){
     if(action===0 || bcOut){
       // 自然歩行のときは速度倍率が乗る (詰まったら緩め、縁石では 0 になる)
       const mv=move*gait*(a.walkMul==null?1:a.walkMul);
-      const nx=Math.max(0.01,Math.min(GRID-0.01,a.x+Math.cos(a.th)*mv));
-      const ny=Math.max(0.01,Math.min(GRID-0.01,a.y+Math.sin(a.th)*mv));
-      const r=Math.max(0,Math.min(GRID-1,Math.floor(nx)));
-      const c=Math.max(0,Math.min(GRID-1,Math.floor(ny)));
+      let nx=Math.max(0.01,Math.min(GRID-0.01,a.x+Math.cos(a.th)*mv));
+      let ny=Math.max(0.01,Math.min(GRID-0.01,a.y+Math.sin(a.th)*mv));
+      let r=Math.max(0,Math.min(GRID-1,Math.floor(nx)));
+      let c=Math.max(0,Math.min(GRID-1,Math.floor(ny)));
       // 通行判定: 既定は実マップ配列(=前方セルが道路/建物か)。確実で、
       // 学習時(マップ配列で通行判定)とも一致するため「seg誤判定で止まる」を防ぐ。
       // SEG_GATE=1 かつ seg_head ありのときだけ seg 判定を使う。
       const useSeg = SEG_GATE && segSession && meta && meta.dino;
-      const mapPassable=passableToward(a.x, a.y, a.th, mv);
+      let mapPassable=passableToward(a.x, a.y, a.th, mv);
+      if(!mapPassable && BC_SHIELD && bcOut && !useSeg && mv>0){
+        const h=bcShieldSlide(a, action, mv, bcRot0);
+        if(h!==null){
+          a.th=(h+Math.PI*2)%(Math.PI*2); mapPassable=true;
+          nx=Math.max(0.01,Math.min(GRID-0.01,a.x+Math.cos(a.th)*mv));
+          ny=Math.max(0.01,Math.min(GRID-0.01,a.y+Math.sin(a.th)*mv));
+          r=Math.max(0,Math.min(GRID-1,Math.floor(nx)));
+          c=Math.max(0,Math.min(GRID-1,Math.floor(ny)));
+        }
+      }
       const passable = FREE_MOVE ? true
                      : (useSeg ? (segPassCache[a.aid] ?? mapPassable) : mapPassable);
       if(passable){

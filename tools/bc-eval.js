@@ -5,6 +5,7 @@
 //   node tools/bc-eval.js [--days=1] [--pop=100] [--seed=4242] [--model=data/bc_policy.onnx] [--model2=<path>] [--cars]
 //
 //   WALK_SKILLS=1 node tools/bc-eval.js … お手本の歩き方をスキル (運ぶ・散歩) で変えて比べる (環境変数は子に渡る)
+//   --shield … 安全層を付けた bc (BC_SHIELD=1) も並べる。壁に掛かる一歩だけ、お手本と同じく壁沿いに滑らせる
 //   --cars … 早送りでも車を走らせる (FAST_CARS=1)。車は描画ループで動くので、付けないと 1 台も走らず
 //            「車との接触」は常に 0 になる。車は Math.random で湧くので、付けると run ごとに結果が揺れる。
 //
@@ -28,6 +29,7 @@ const DAYS=arg('days','1'), POP=arg('pop','100'), SEED=arg('seed','4242');
 const MODEL=path.resolve(arg('model', path.join(__dirname,'..','data','bc_policy.onnx')));
 const MODEL2=arg('model2', null);
 const CARS=process.argv.includes('--cars');
+const SHIELD=process.argv.includes('--shield');
 const TMP=fs.mkdtempSync(path.join(os.tmpdir(),'mesa-bc-eval-'));
 
 function run(tag, extra, port){
@@ -57,6 +59,7 @@ function run(tag, extra, port){
   const jobs=[run('pursuit', {MOVE_MODE:'pursuit'}, 9701),
               run('bc',      {MOVE_MODE:'bc', BC_MODEL:MODEL}, 9702)];
   if(MODEL2) jobs.push(run('bc2', {MOVE_MODE:'bc', BC_MODEL:path.resolve(MODEL2)}, 9703));
+  if(SHIELD) jobs.push(run('bc+shield', {MOVE_MODE:'bc', BC_MODEL:MODEL, BC_SHIELD:'1'}, 9704));
   const R=await Promise.all(jobs);
   for(const r of R){
     if(r.errs.length) console.log(`  ⚠ ${r.tag}: ${r.errs[0]}`);
@@ -78,6 +81,7 @@ function run(tag, extra, port){
     ['経路の引き直し',          e=>e.replans],
     ['救出 (位置を寄せた)',     e=>e.unstick],
     ['壁への踏み出し (viols)',  e=>e.viols],
+    ['  安全層が滑らせた',      e=>e.shield&&e.shield.slid ? e.shield.slid : '-'],
     ['速さ (セル/tick)',        e=>e.speed],
     ['人との接触 /100人',       e=>e.personContacts],
     ['車との接触 /100人',       e=>e.carContacts],
