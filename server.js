@@ -4278,8 +4278,14 @@ const ANIM_SINK_SEC  = envNum('ANIM_SINK_SEC', 3.0);
 const EVENT_CAM_SEC  = envNum('EVENT_CAM_SEC', 9);      // 1イベントを映す秒数
 // 閉店
 const CLOSE_PER_DAY   = Math.max(1, Math.round(tempoUp(envNum('CLOSE_PER_DAY', 2))));
-const GRACE_DAYS      = Math.max(1, Math.round(tempoDown(envNum('GRACE_DAYS', 3))));
-const CLOSE_FRAC      = Math.min(0.9, tempoUp(envNum('CLOSE_FRAC', 0.25)));
+// ★ 猶予と閉店の線には**倍率を掛けない**。掛けていたころは TEMPO=4 で 猶予 1 日・
+//   同業平均の 90% 未満で閉店になり、来客の ema は 0 から始まる (開店翌朝は初日の来客の 0.3 倍)
+//   ので、新しい店は初日に既存店の約 2.7 倍の客が来ないと潰れた。
+//   実測 (村 40 日・seed 1001): 閉店判定で閉まった 11 軒は全部 築 1〜2 日、飲食+買い物は 2 軒止まり。
+//   倍率を外すと 7 軒 (最大 10)。猶予だけ戻しても 2 軒のまま (3 日目でも ema は 0.66v)。
+//   速さは 1 日の閉店数 (CLOSE_PER_DAY) と取り壊し (DEMOLISH_DAYS) の倍率で出す。
+const GRACE_DAYS      = Math.max(1, Math.round(envNum('GRACE_DAYS', 3)));
+const CLOSE_FRAC      = Math.min(0.9, envNum('CLOSE_FRAC', 0.25));
 // 業種ごとに最低これだけは残す。2 だと「同業3軒以上」でないと1軒も閉められず、
 // 小さい街ではほとんどの業種が2軒で止まって**閉店が一度も起きなかった**。
 const MIN_PER_CAT     = envNum('MIN_PER_CAT', 1);       // ここは倍率を掛けない (最低限の安全弁)
