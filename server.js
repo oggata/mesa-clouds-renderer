@@ -14538,8 +14538,9 @@ function bcShieldSlide(a, action, mv, rot){
   const sg = action===1 ? -1 : action===2 ? 1
            : (Math.sign(Math.atan2(Math.sin(Math.atan2(a.gy-a.y, a.gx-a.x)-a.th), Math.cos(Math.atan2(a.gy-a.y, a.gx-a.x)-a.th)))||1);
   const lim=rot*WALK_CFG.pivotRate;
-  for(let t=rot*0.5; t<=lim+1e-9; t+=rot*0.5){
-    const h=a.th+sg*t;
+  // 方策が曲がった側を先に、無ければ反対側も (片側だけだと取り消しが 1.7〜2.9 倍残った)
+  for(const s of [sg, -sg]) for(let t=rot*0.5; t<=lim+1e-9; t+=rot*0.5){
+    const h=a.th+s*t;
     if(passableToward(a.x, a.y, h, mv)){ if(WALK_EVAL) _wev.shield.slid++; return h; }
   }
   if(WALK_EVAL) _wev.shield.held++;
@@ -14628,8 +14629,15 @@ const BC_STOP   = envNum('BC_STOP', 0.05);    // 速度頭がこれ未満なら�
 //     4 → 1.4 / 1.6%  42 / 45                    ∞ → 0.9 / 0.9%  19 / 37 (引き直しも最少、到着率も同等以上)
 const BC_PIVOT_KEEP = envNum('BC_PIVOT_KEEP', Infinity);
 // 安全層 (shield)。方策の一歩が壁 (通れないセル) に掛かるときだけ、お手本 (walk.js の 6) と同じ
-// 「壁沿いに rot/2 刻みで pivotRate 倍まで余分に曲がって滑る」を試し、通れた向きで歩く。通れる向きが
-// 無ければ今までどおりその一歩は取り消し (壁への踏み出しに数える)。
+// 「壁沿いに rot/2 刻みで pivotRate 倍まで余分に曲がって滑る」を試し、通れた向きで歩く。方策が曲がった側
+// (前進ならゴールの側) を先に、無ければ反対側も探す。どちらも無ければ今までどおりその一歩は取り消し
+// (壁への踏み出しに数える)。
+//   実測 (2日・100人、tools/bc-eval.js --shield。bc / 片側だけ / 両側。お手本は 15〜23):
+//     壁への踏み出し  seed 4242: 5,982 / 2,143 / 922   seed 7: 7,127 / 2,626 / 895   4242 車あり: 6,341 / 1,910 / 1,143
+//     立ち往生 %      1.26 / 1.06 / 0.87                 1.56 / 1.08 / 0.84             1.38 / 1.09 / 0.74
+//     救出            64 / 51 / 38                       72 / 46 / 44                   66 / 47 / 29
+//   到着率・歩道・速さ・人との接触はどれもお手本並みのまま。反対側へ曲げても左右に揺れる癖は戻らない (0〜0.2%)。
+//   車との接触は 0.25 / 0.26 / 0.30 (お手本 0.22) で、車は Math.random で湧くので run ごとの揺れの内
 //   ★ 壁への踏み出しの 99.6% は建物・木のすぐ隣で、6 割は「お手本なら壁沿いに滑っていた」所
 //     (TRACE_FILE + tools/trace_viz の d_viol)。64×64 の目線で壁との 0.1 セルの差を当てさせるより、
 //     実機のロボットの低レベル安全層と同じく地図で最後の一歩だけ確かめる方が素直。
