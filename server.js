@@ -10070,6 +10070,11 @@ function maybeClose(day){
     const mean=peers.length?peers.reduce((x,y)=>x+y,0)/peers.length:0;
     if(mean<=0){ skipMean++; continue; }
     if(shopHealth(st)>=mean*CLOSE_FRAC){ skipHealth++; continue; }
+    // 何で潰れたかを残す (築日数・健全度・同業平均)。新しい店は ema が 0 から始まるので、
+    // 築浅の店がここに並ぶなら「客が来ない」のか「平均に追いつく前に切られた」のかを見分けられる
+    console.log(`[Close] 閉店 ${BLDG_TYPES[st.typeIdx].label} (${st.r},${st.c}) 築${day-(st.born||0)}日 `
+      + `健全度${shopHealth(st).toFixed(2)} (ema${st.ema.toFixed(2)} 来客累計${st.visits||0}) `
+      + `/ 同業${peers.length}軒の平均${mean.toFixed(2)} × ${CLOSE_FRAC.toFixed(2)}`);
     closeShop(st, day); closed++;
   }
   // 「一軒も潰れない」ときに何が効いているのかは外から見えないので、内訳を出す。
