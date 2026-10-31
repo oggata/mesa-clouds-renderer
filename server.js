@@ -314,6 +314,11 @@ const SOC = require('./src/social.js');
 const PT  = require('./src/pastime.js');   // 暇な時間の娯楽 (建物も小物も増やさない)
 const EV  = require('./src/events.js');    // 良いこと・悪いこと (病気の発症もここに一本化)
 const CH  = require('./src/chronicle.js'); // 住民ごとの来歴 (!story で読める)
+const DR  = require('./src/dreamer.js');   // 夜の振り返り: 経験の結果から性格を少しずつ動かす
+// ★ 既定 OFF。DREAM=1 のときだけ経験を積み、毎晩性格のずれを更新する。
+//   性格は VEC の欲求・B 層の方策 (bpol) の入力 (traitsOf) に効くので、過ごし方が変わる。
+//   ずれは ±0.25 までなので、学習した方策の入力の範囲 (0〜1) からは出ない。
+const DREAM_ON = process.env.DREAM === '1';
 const RNG = require('./src/rng.js');       // 種の決まった乱数 (シミュレーションだけが使う)
 const WIT = require('./src/witness.js');   // 目撃台帳 (犯行を「誰がどこまで見たか」)
 const AL  = require('./src/alibi.js');     // アリバイ台帳 (その時間、誰がどこに居たか)
@@ -7102,7 +7107,8 @@ function cityToJSON(){
                   n:a.viewer?a.name:undefined, v:a.viewer?1:undefined,
                   b:a.viewer?a.by:undefined, c:a.cheers||undefined,
                   p:top.length?Object.fromEntries(top.map(([k,v])=>[k,[+v.s.toFixed(2), v.n||0]])):undefined,
-                  t:a.taught||undefined, r:rel, e:eco, ts:TASTE.serialize(a)};
+                  t:a.taught||undefined, r:rel, e:eco, ts:TASTE.serialize(a),
+                  dx:DREAM_ON?DR.serialize(a):undefined};
     }
   }
   return {
@@ -7759,7 +7765,7 @@ function chainEvent(a, E, near){
   // 貸し借りは関係として残す (b が a に貸した)。返済と取り立ては stepDebts が回す。
   if(P.lend && SOCIAL_ON && honest){
     SOC.lend(SOC_STATE, b, a, P.lend, day);
-    CH.push(b, {day, icon:'💸', ja:`${a.name} に ${P.lend} 貸した`, en:`lent ${P.lend} to ${a.name}`});
+    CH.push(b, {day, icon:'💸', w:a.name, ja:`${a.name} に ${P.lend} 貸した`, en:`lent ${P.lend} to ${a.name}`});
   }
   const G = R.grudge || P.grudge;
   if(G && SOCIAL_ON){
@@ -7768,11 +7774,15 @@ function chainEvent(a, E, near){
     if(f1||f2) onFeud(a, b);
   }
   _evStat[R.id]=(_evStat[R.id]||0)+1;
-  CH.push(b, {day, icon:R.icon, ja:R.ja, en:R.en});
+  CH.push(b, {day, icon:R.icon, k:R.id, ja:R.ja, en:R.en});
   // 届いたときだけ本人に返す (持ち去られたら本人には何も起きない = 財布は戻らない)
   if(honest && P.backGood){
     applyEventFx(a, P.backGood);
     CH.push(a, {day, icon:P.backGood.icon, ja:P.backGood.ja, en:P.backGood.en});
+    // ★ 振り返りに渡すのは**返ってきた側 (a) だけ**。届けた/黙っていたは b が
+    //   自分の正直さで選んだことなので、b の証拠にすると性格が自分を強める輪になる。
+    if(DREAM_ON) DR.note(a, {kind:'event', id:P.from==='wallet_lost'?'wallet_back':'helped_back',
+                             day, label:`${P.backGood.icon} ${P.backGood.ja}`});
   }
   // 連鎖は**必ず**見出しに出す。二人の名前が並ぶ行はこの街でいちばん物語になる。
   //   ただし quiet の連鎖 (もめ事) だけは別。数が多いので流すと開店/閉店を押し出すし、
@@ -7954,8 +7964,8 @@ function stepOutings(dtSec){
     const day=gameDay();
     news('life', `🍻 ${a.name} と ${b.name} が ${place} へ ${vj}`,
                  `${a.name} and ${b.name} ${ve} at the ${place}`);
-    CH.push(a, {day, icon:'🍻', ja:`${b.name} と ${place} へ ${vj}`, en:`${ve} with ${b.name}`});
-    CH.push(b, {day, icon:'🍻', ja:`${a.name} と ${place} へ ${vj}`, en:`${ve} with ${a.name}`});
+    CH.push(a, {day, icon:'🍻', w:b.name, ja:`${b.name} と ${place} へ ${vj}`, en:`${ve} with ${b.name}`});
+    CH.push(b, {day, icon:'🍻', w:a.name, ja:`${a.name} と ${place} へ ${vj}`, en:`${ve} with ${a.name}`});
     pushTalkLine(a.name, JA_HUD ? `${place} でも行く?` : `Fancy going to the ${place}?`);
     pushTalkLine(b.name, mid ? (JA_HUD ? 'いいね、途中で落ち合おう' : "Sure — let's meet halfway.")
                              : (JA_HUD ? 'いいね、行こう' : "Sure, let's go."));
@@ -7984,7 +7994,8 @@ function stepEvents(dtSec){
     if(!E) continue;
     applyEventFx(a, E);
     _evStat[E.id]=(_evStat[E.id]||0)+1;
-    CH.push(a, {day:gameDay(), icon:E.icon, ja:E.ja, en:E.en});
+    CH.push(a, {day:gameDay(), icon:E.icon, k:E.id, ja:E.ja, en:E.en});
+    if(DREAM_ON) DR.note(a, {kind:'event', id:E.id, day:gameDay(), label:`${E.icon} ${E.ja}`});
     // ★ 相手を巻き込む出来事なら、近くの誰かに「その続き」を起こす。
     //   一つの出来事から二人分の話が生まれるので、住民どうしが交わる。
     const mate = chainEvent(a, E, _evBuf);
@@ -8782,6 +8793,10 @@ function traitsOf(a){
   t[5]=Math.max(0,Math.min(1, d.enterprise!=null?d.enterprise:mix('enterprise',0.3)));
   t[6]=Math.max(0,Math.min(1, d.honesty!=null?d.honesty:mix('honesty',0.7)));
   t[7]=mix('homebody',  0.3+0.45*old);                    // 出不精
+  // 夜の振り返り (dreamer.js) で育ったずれを足す。土台 (上の値) は変えない。
+  //   ずれが動いた晩は dreamDaily が a._traits を捨てるので、ここで組み直される。
+  const dr=DREAM_ON ? DR.driftOf(a) : null;
+  if(dr) for(let k=0;k<8;k++) t[k]=Math.max(0, Math.min(1, t[k]+dr[k]));
   a._traits=t;
   return t;
 }
@@ -11354,8 +11369,12 @@ function onFriend(a, b){
   const day=gameDay();
   // 来歴には**必ず両方に**残す。ニュースは1日の上限で間引かれるが、
   // 「誰と友達になったか」は本人の一生の話なので落とさない。
-  CH.push(a, {day, icon:'🤝', mark:true, ja:`${b.name} と友達になった`, en:`became friends with ${b.name}`});
-  CH.push(b, {day, icon:'🤝', mark:true, ja:`${a.name} と友達になった`, en:`became friends with ${a.name}`});
+  CH.push(a, {day, icon:'🤝', mark:true, w:b.name, ja:`${b.name} と友達になった`, en:`became friends with ${b.name}`});
+  CH.push(b, {day, icon:'🤝', mark:true, w:a.name, ja:`${a.name} と友達になった`, en:`became friends with ${a.name}`});
+  if(DREAM_ON){   // had = この友達より前にいた友達の数 (何人目か)
+    DR.note(a, {kind:'friend', day, had:SOC.degreeOf(a)-1, label:`🤝 ${b.name}`});
+    DR.note(b, {kind:'friend', day, had:SOC.degreeOf(b)-1, label:`🤝 ${a.name}`});
+  }
   if(day!==_friendNewsDay){ _friendNewsDay=day; _friendNewsN=0; }
   const viewer = a.viewer || b.viewer;
   if(!viewer && _friendNewsN>=FRIEND_NEWS_PER_DAY) return;
@@ -11402,8 +11421,9 @@ function stepDebts(day){
         const amt=SOC.repay(SOC_STATE, lender, k, e.debt);
         borrower.cash-=amt; lender.cash=(lender.cash||0)+amt;
         paid++;
-        CH.push(lender, {day, icon:'🧾', ja:`${borrower.name} が ${Math.round(amt)} 返してくれた`,
+        CH.push(lender, {day, icon:'🧾', w:borrower.name, ja:`${borrower.name} が ${Math.round(amt)} 返してくれた`,
                          en:`${borrower.name} paid back ${Math.round(amt)}`});
+        if(DREAM_ON) DR.note(lender, {kind:'repaid', day, label:`🧾 ${borrower.name}`});
         continue;
       }
       // 返ってこない日が積み上がる
@@ -11423,8 +11443,12 @@ function onFeud(a, b){
   if(!CITY) return;
   CITY.stats.feuds=(CITY.stats.feuds||0)+1;
   const day=gameDay();
-  CH.push(a, {day, icon:'💢', mark:true, ja:`${b.name} と険悪になった`, en:`fell out with ${b.name}`});
-  CH.push(b, {day, icon:'💢', mark:true, ja:`${a.name} と険悪になった`, en:`fell out with ${a.name}`});
+  CH.push(a, {day, icon:'💢', mark:true, w:b.name, ja:`${b.name} と険悪になった`, en:`fell out with ${b.name}`});
+  CH.push(b, {day, icon:'💢', mark:true, w:a.name, ja:`${a.name} と険悪になった`, en:`fell out with ${a.name}`});
+  if(DREAM_ON){
+    DR.note(a, {kind:'feud', day, label:`💢 ${b.name}`});
+    DR.note(b, {kind:'feud', day, label:`💢 ${a.name}`});
+  }
   if(day!==_feudNewsDay){ _feudNewsDay=day; _feudNewsN=0; }
   if(!(a.viewer||b.viewer) && _feudNewsN>=FEUD_NEWS_PER_DAY) return;
   _feudNewsN++;
@@ -12228,6 +12252,19 @@ function _noteVisit(a, st){
   }
 }
 
+// 振り返りの材料: 来店の採点を渡す。期待 (本人のいつもの外出) との比較は dreamer.js 側。
+// ★ 採点は learnFromVisit と**同じ 3 項** (近さ + 集積 − 混雑) で、どれも店と道の側で
+//   決まる。learnFromVisit は別の作業 (見た目の好み) が触っているので中には足さず、
+//   呼ぶ直前にここで同じ式を組む。式を変えるときは両方そろえること。
+function dreamVisit(a, st, pathLen){
+  if(!st || !CHOOSABLE(st.typeIdx)) return;
+  const key=prefKey(st), pe=a.pref && a.pref[key], first=!(pe && pe.n>0);
+  const crowd=Math.min(CROWD_MAX, (st.visitsToday||0)*CROWD_PER_VISIT);
+  const reward=Math.max(0, Math.min(1, 1 - (pathLen||8)/PREF_FAR)) + aggloBonus(st.r, st.c) - crowd;
+  DR.note(a, {kind:'visit', day:gameDay(), first, food:FOOD_IDX.includes(st.typeIdx),
+    reward, label:`${BLDG_TYPES[st.typeIdx].label}${first?' (初)':''} ${reward.toFixed(2)}`});
+}
+
 function onArrive(a, dest){
   // 着いた建物が本当に目的地だったか。map 版は地図を信じるので常に真、
   // vision 版 (Phase B) だけが見た目と照合する。偽なら割り込みが上がり、
@@ -12240,6 +12277,7 @@ function onArrive(a, dest){
   const st=structAt(dest[0], dest[1]);
   if(!st) return;
   if(HLP_NET) _noteVisit(a, st);                     // ハイポリシーの観測 (来店の記憶)
+  if(DREAM_ON) dreamVisit(a, st, a.path?a.path.length:null);   // 行きつけを覚える**前**に (初めてかを見る)
   learnFromVisit(a, st, a.path?a.path.length:null);   // 行きつけを覚える
   if(st.state==='open'){
     st.visits++; st.visitsToday++;
@@ -12266,6 +12304,28 @@ function onArrive(a, dest){
   }
 }
 
+// ── 夜の振り返り (dreamer.js) ───────────────────────────────────────────────
+// 1日に溜まった「経験の結果」を住民ごとにまとめ、性格のずれを少し動かす。
+// 動いた人は traitsOf のキャッシュを捨てる (翌日の欲求から効く)。
+function dreamDaily(day){
+  let changed=0, contra=0, noted=0;
+  const moved={};
+  const center=DR.townCenter(agents);   // 人並みより良かった/悪かった分だけ動かす (dreamer.js)
+  for(const a of agents){
+    const r=DR.dream(a, day, center);
+    if(r.changed.length){ changed++; a._traits=null; }
+    contra+=r.contra.length;
+    for(const c of r.changed) moved[c.axis]=(moved[c.axis]||0)+c.delta;
+    for(const n of r.notes){
+      CH.push(a, {day, icon:'🌙', nt:true, ja:n.ja, en:n.en});   // 回数には数えない (/dream と resident で根拠つきで読める)
+      noted++;
+    }
+  }
+  const mv=Object.entries(moved).map(([k,v])=>`${k}${v>=0?'+':''}${v.toFixed(2)}`).join(' ');
+  console.log(`[Dream] Day${day+1} 性格が動いた ${changed}/${agents.length}人 矛盾${contra}件 来歴${noted}行`
+            + (mv?` | 合計 ${mv}`:''));
+}
+
 // ── 日次のまとめ ───────────────────────────────────────────────────────────
 function dailyRollover(day){
   if(!CITY || !CITY_EVOLVE) return;
@@ -12279,6 +12339,7 @@ function dailyRollover(day){
   rolloverVisits();                       // 先に EMA を更新してから閉店判定する
   if(SOCIAL_ON) SOC.dailyDecay(SOC_STATE, agents);   // 会わない相手との関係は薄れる
   stepDebts(day);                                   // 返済と取り立て (借金が恨みに育つ)
+  if(DREAM_ON) dreamDaily(day);                     // 夜の振り返り (返済・もめ事まで入れてから)
   const roads=promoteFootpaths(day);
   const roadsBack=decayRoads(day);        // 使われなくなった道は空き地へ戻す
   reclassRoads();                         // よく使われる道は太く、使われない道は路地へ
@@ -14208,6 +14269,7 @@ function initAgents(S){
       if(sv.o && structAt(sv.o[0],sv.o[1])){ a.owns=[...sv.o]; restored++; }
       if(sv.r && SOCIAL_ON){ SOC.restoreAgent(a, sv.r); rels++; }
       if(sv.e && ECON_ON) ECO.restoreAgent(a, sv.e);
+      if(sv.dx && DREAM_ON){ DR.restore(a, sv.dx); a._traits=null; }
       if(sv.sn && applyAgentSnap(a, sv.sn)) snapped++;
     }
     if(snapped) console.log(`[City] ${snapped}人の居場所と体調を復元 (分岐はここから始まる)`);
@@ -16076,9 +16138,17 @@ function handleChatCommand(text, author){
     pushTalkLine(a.name, JA_HUD ? 'これまでのこと' : 'my story so far');
     for(const l of ls) pushTalkLine('', l);
     if(!ls.length) pushTalkLine('', JA_HUD ? 'まだ何もありません' : 'nothing yet');
+    // ★ 直近の 6 行だけだと 300 日生きた人も 41 日目の人も同じに見える。
+    //   輪バッファから落ちた分も「何度起きたか」で数えてあるので、多いものを 3 つ添える。
+    const often=CH.summary(a, JA_HUD, 3, 3);
+    if(often.length){
+      pushTalkLine('', JA_HUD ? '── よくあること' : '── most often');
+      for(const l of often) pushTalkLine('', l);
+    }
+    const all=[...ls, ...often];
     return {ok:true, msg:`story ${a.name}`,
-      reply: ls.length ? `${a.name}: ${ls.join(' / ')}`.slice(0,340)
-                       : (JA_HUD?`${a.name} はまだ来歴がありません`:`${a.name} has no story yet`)};
+      reply: all.length ? `${a.name}: ${all.join(' / ')}`.slice(0,340)
+                        : (JA_HUD?`${a.name} はまだ来歴がありません`:`${a.name} has no story yet`)};
   }
 
   // 研究: 視聴者のアイデアを掲示板に貼る / いまの研究の様子を聞く
@@ -16214,6 +16284,7 @@ function viewerCheer(query, who){
   if(!a) return {ok:false, msg:'no match'};
   _lastCheerAt=now;
   a.cheers=(a.cheers||0)+1;
+  if(DREAM_ON) DR.note(a, {kind:'cheer', day:gameDay(), had:a.cheers-1, label:`📣 ${_ascii(who||'viewer').slice(0,16)}`});
   a.bored=Math.max(0, (a.bored||0)-CHEER_RELIEF);
   lifeNews.push({day:gameDay(), shape:'cheer',
     en:`${a.name} was cheered by ${who} (${a.cheers} total)`,
@@ -16488,7 +16559,7 @@ const TOWN_TOOLS = [
       category:{type:'STRING', description:'業種で絞る', enum:['eat','shop','fun','care','home','work','all']},
       limit:{type:'INTEGER', description:'件数 (既定5, 最大20)'} }, required:['sort'] } },
   { name:'resident',
-    description:'住民ひとりの詳しい状況 (仕事・所持金・交友・行きつけの店)。名前で引く。',
+    description:'住民ひとりの詳しい状況 (仕事・所持金・交友・行きつけの店) と来歴 (最近の出来事・何度も起きたこと・経験で変わった性格とその根拠)。「どんな人?」もこれで答える。名前で引く。',
     parameters:{ type:'OBJECT', properties:{ name:{type:'STRING'} }, required:['name'] } },
   { name:'place',
     description:'建物1軒の詳しい状況。"12,18" のような座標か、業種名 (ramen など) で引く。',
@@ -16539,7 +16610,13 @@ function toolResident(args){
     student:!!a.school, cash:Math.round(a.cash||0),
     jobless:ECO.isJobless(a), desperation:+(a.desper||0).toFixed(2),
     crimes:a.crimes||0, inJail:ECO.inJail(a), cheers:a.cheers||0,
-    favouritePlaces:fav, closeTo:rel};
+    favouritePlaces:fav, closeTo:rel,
+    // ★ 来歴を渡す。以前は職業と行きつけしか返さず、「◯◯はどんな人?」に答える材料が
+    //   無かった。直近の出来事・何度も起きたこと・夜の振り返りでの変化 (根拠つき) の 3 段。
+    //   人物評はこの 3 つから書かせる (書かれていない性格を推測させない)。
+    recent:CH.lines(a, JA_HUD, 8),
+    often:CH.summary(a, JA_HUD, 6),
+    changes:DREAM_ON ? DR.explain(a, JA_HUD, 3) : undefined};
 }
 
 function toolPlace(args){
@@ -18624,6 +18701,38 @@ tick(); setInterval(tick, ${ms});
       res.writeHead(502);
       res.end(JSON.stringify({ok:false, error:GEM.lastError}));
     }
+    return;
+  }
+
+  // 夜の振り返り: 性格のずれと、その根拠になった経験
+  //   /dream            … 街全体 (よく動いた人の上位)
+  //   /dream?who=<名前>  … 1人ぶん (ずれ・持ち越し中の経験の数・最近の気づきと根拠・来歴の回数)
+  if(urlPath==='/dream'){
+    const q=new URL(req.url,'http://x').searchParams;
+    res.setHeader('Content-Type','application/json');
+    if(!DREAM_ON){
+      res.writeHead(200); res.end(JSON.stringify({ok:false, enabled:false, hint:'DREAM=1 で有効'}));
+      return;
+    }
+    const who=q.get('who');
+    if(who){
+      const hit=findAgentByQuery(who);
+      const a=hit && hit.idx>=0 ? agents[hit.idx] : null;
+      if(!a){ res.writeHead(404); res.end(JSON.stringify({ok:false,error:`no match: ${who}`})); return; }
+      const tr=traitsOf(a), traits={};
+      DR.AXES.forEach((k,i)=>{ traits[k]=+tr[i].toFixed(3); });
+      res.writeHead(200);
+      res.end(JSON.stringify({ok:true, name:a.name, aid:a.aid, traits, ...DR.describe(a),
+        tally:CH.summary(a, JA_HUD, 8)}));
+      return;
+    }
+    const top=agents.map(a=>{
+      const d=DR.describe(a), mag=Object.values(d.drift).reduce((s,v)=>s+Math.abs(v),0);
+      return {name:a.name, aid:a.aid, drift:d.drift, pending:d.pending, mag:+mag.toFixed(3)};
+    }).sort((x,y)=>y.mag-x.mag);
+    res.writeHead(200);
+    res.end(JSON.stringify({ok:true, day:gameDay()+1, residents:agents.length,
+      evolved:top.filter(x=>x.mag>0).length, cfg:DR.C, top:top.slice(0, +q.get('n')||10)}));
     return;
   }
 
