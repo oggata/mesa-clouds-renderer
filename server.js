@@ -315,6 +315,11 @@ const SOC = require('./src/social.js');
 const PT  = require('./src/pastime.js');   // 暇な時間の娯楽 (建物も小物も増やさない)
 const EV  = require('./src/events.js');    // 良いこと・悪いこと (病気の発症もここに一本化)
 const CH  = require('./src/chronicle.js'); // 住民ごとの来歴 (!story で読める)
+const DR  = require('./src/dreamer.js');   // 夜の振り返り: 経験の結果から性格を少しずつ動かす
+// ★ 既定 OFF。DREAM=1 のときだけ経験を積み、毎晩性格のずれを更新する。
+//   性格は VEC の欲求・B 層の方策 (bpol) の入力 (traitsOf) に効くので、過ごし方が変わる。
+//   ずれは ±0.25 までなので、学習した方策の入力の範囲 (0〜1) からは出ない。
+const DREAM_ON = process.env.DREAM === '1';
 const RNG = require('./src/rng.js');       // 種の決まった乱数 (シミュレーションだけが使う)
 const WIT = require('./src/witness.js');   // 目撃台帳 (犯行を「誰がどこまで見たか」)
 const AL  = require('./src/alibi.js');     // アリバイ台帳 (その時間、誰がどこに居たか)
@@ -334,6 +339,11 @@ const VEC = require('./src/vec.js');
 // 見た目の好み (MobileCLIP-S0 の空間)。行ったことの無い店にも「見た目が好み」で効く。
 // 埋め込みは tools/clip/embed.mjs が事前に作った data/clip_emb.json を読むだけで、推論はしない。
 const TASTE = require('./src/taste.js');
+// 動作スキル (D 層) の模倣学習: pursuit の歩き方を記録して小さい CNN に真似させる。
+// ラベルの落とし方と .npy の読み書きはここ (ツールと共用するため server.js の外に置く)。
+const BC = require('./src/bc.js');
+const BPOL = require('./src/bpol.js');
+const TRACE = require('./src/trace.js');
 const TECH_ON = process.env.TECH !== '0' && process.env.CITY_EVOLVE !== '0';
 const { OTHER, ROAD, BUILDING, TREE } = MW;
 // 道路のクラス分け・オートタイルのマスク・アトラスの UV。
@@ -829,6 +839,19 @@ async function loadRaycastTextures(){
     rcTex[treeTexIndex()]=f;
     console.log('[Raycast] tree.jpg 無し → 無地で代替');
   }
+  // 写真の無い種類 (公園・グラウンド = open:true) は fallbackColor の無地で埋める。
+  //   ★ 埋めないと 2 つの形で壊れていた:
+  //     ・下の rcTexReady が every() なので**観測用テクスチャ全体が無効**になり、
+  //       FPV が空と地面だけの絵になる (open を足した時点から 32/34 で ready=false だった)
+  //     ・敷地のセルは MAP 上 BUILDING = 通れないのに、レイが当たっても描かれず
+  //       「見えないのに通れない」になる (木で一度やった失敗と同じ形)
+  BLDG_TYPES.forEach((bt,i)=>{
+    if(rcTex[i] || bt.textureFile) return;          // 写真があるはずの種類の欠けは直さない (警告のまま)
+    const f=new Float32Array(RC_TW*RC_TH*3), col=bt.fallbackColor||0x808080;
+    const R=((col>>16)&255)/255, G=((col>>8)&255)/255, B=(col&255)/255;
+    for(let k=0;k<f.length;k+=3){ f[k]=R; f[k+1]=G; f[k+2]=B; }
+    rcTex[i]=f;
+  });
   rcTexReady = rcTex.length>0 && rcTex.every(t=>t);
   console.log(`[Raycast] textures ${rcTex.filter(t=>t).length}/${rcTex.length} loaded  ready=${rcTexReady}`);
 }
@@ -922,7 +945,10 @@ function drawAgentSprites(buf, cfg, self, others, zbuf){
 
 function renderFPImageCfg(map, agent, cfg, others){
   const W=cfg.w, H=cfg.h, HW=H*W;
-  const zbuf = FPV_AGENTS ? new Float32Array(W).fill(1e9) : null;
+  // 人を描くか。cfg.agents を持たない cfg (persona meta 由来) は従来どおり FPV_AGENTS に従う。
+  // BC の目線 (bcRenderCfg) だけが明示的に true を渡す — 「人をよける」を画像から学ばせるため。
+  const drawAg = cfg.agents!=null ? cfg.agents : FPV_AGENTS;
+  const zbuf = drawAg ? new Float32Array(W).fill(1e9) : null;
   const sky=cfg.sky, fl=cfg.floor, FOV=cfg.fov;
   const buf=getRenderBuf(W,H);
   // 背景: 上半分=空 / 下半分=地面
@@ -1004,7 +1030,7 @@ function renderFPImageCfg(map, agent, cfg, others){
       buf[pi]=tex[ti]*br; buf[HW+pi]=tex[ti+1]*br; buf[2*HW+pi]=tex[ti+2]*br;
     }
   }
-  if(FPV_AGENTS && others) drawAgentSprites(buf, cfg, agent, others, zbuf);
+  if(drawAg && others) drawAgentSprites(buf, cfg, agent, others, zbuf);
   return buf;
 }
 
@@ -4698,8 +4724,14 @@ const ANIM_SINK_SEC  = envNum('ANIM_SINK_SEC', 3.0);
 const EVENT_CAM_SEC  = envNum('EVENT_CAM_SEC', 9);      // 1イベントを映す秒数
 // 閉店
 const CLOSE_PER_DAY   = Math.max(1, Math.round(tempoUp(envNum('CLOSE_PER_DAY', 2))));
-const GRACE_DAYS      = Math.max(1, Math.round(tempoDown(envNum('GRACE_DAYS', 3))));
-const CLOSE_FRAC      = Math.min(0.9, tempoUp(envNum('CLOSE_FRAC', 0.25)));
+// ★ 猶予と閉店の線には**倍率を掛けない**。掛けていたころは TEMPO=4 で 猶予 1 日・
+//   同業平均の 90% 未満で閉店になり、来客の ema は 0 から始まる (開店翌朝は初日の来客の 0.3 倍)
+//   ので、新しい店は初日に既存店の約 2.7 倍の客が来ないと潰れた。
+//   実測 (村 40 日・seed 1001): 閉店判定で閉まった 11 軒は全部 築 1〜2 日、飲食+買い物は 2 軒止まり。
+//   倍率を外すと 7 軒 (最大 10)。猶予だけ戻しても 2 軒のまま (3 日目でも ema は 0.66v)。
+//   速さは 1 日の閉店数 (CLOSE_PER_DAY) と取り壊し (DEMOLISH_DAYS) の倍率で出す。
+const GRACE_DAYS      = Math.max(1, Math.round(envNum('GRACE_DAYS', 3)));
+const CLOSE_FRAC      = Math.min(0.9, envNum('CLOSE_FRAC', 0.25));
 // 業種ごとに最低これだけは残す。2 だと「同業3軒以上」でないと1軒も閉められず、
 // 小さい街ではほとんどの業種が2軒で止まって**閉店が一度も起きなかった**。
 const MIN_PER_CAT     = envNum('MIN_PER_CAT', 1);       // ここは倍率を掛けない (最低限の安全弁)
@@ -7532,7 +7564,8 @@ function cityToJSON(){
                   n:a.viewer?a.name:undefined, v:a.viewer?1:undefined,
                   b:a.viewer?a.by:undefined, c:a.cheers||undefined,
                   p:top.length?Object.fromEntries(top.map(([k,v])=>[k,[+v.s.toFixed(2), v.n||0]])):undefined,
-                  t:a.taught||undefined, r:rel, e:eco, ts:TASTE.serialize(a)};
+                  t:a.taught||undefined, r:rel, e:eco, ts:TASTE.serialize(a),
+                  dx:DREAM_ON?DR.serialize(a):undefined};
     }
   }
   return {
@@ -8210,7 +8243,7 @@ function chainEvent(a, E, near){
   // 貸し借りは関係として残す (b が a に貸した)。返済と取り立ては stepDebts が回す。
   if(P.lend && SOCIAL_ON && honest){
     SOC.lend(SOC_STATE, b, a, P.lend, day);
-    CH.push(b, {day, icon:'💸', ja:`${a.name} に ${P.lend} 貸した`, en:`lent ${P.lend} to ${a.name}`});
+    CH.push(b, {day, icon:'💸', w:a.name, ja:`${a.name} に ${P.lend} 貸した`, en:`lent ${P.lend} to ${a.name}`});
   }
   const G = R.grudge || P.grudge;
   if(G && SOCIAL_ON){
@@ -8227,11 +8260,15 @@ function chainEvent(a, E, near){
     if(!CR.startFight(CROWD_STATE, crowdCtx(), a, b)){ enterWander(a); enterWander(b); }
   }
   _evStat[R.id]=(_evStat[R.id]||0)+1;
-  CH.push(b, {day, icon:R.icon, ja:R.ja, en:R.en});
+  CH.push(b, {day, icon:R.icon, k:R.id, ja:R.ja, en:R.en});
   // 届いたときだけ本人に返す (持ち去られたら本人には何も起きない = 財布は戻らない)
   if(honest && P.backGood){
     applyEventFx(a, P.backGood);
     CH.push(a, {day, icon:P.backGood.icon, ja:P.backGood.ja, en:P.backGood.en});
+    // ★ 振り返りに渡すのは**返ってきた側 (a) だけ**。届けた/黙っていたは b が
+    //   自分の正直さで選んだことなので、b の証拠にすると性格が自分を強める輪になる。
+    if(DREAM_ON) DR.note(a, {kind:'event', id:P.from==='wallet_lost'?'wallet_back':'helped_back',
+                             day, label:`${P.backGood.icon} ${P.backGood.ja}`});
   }
   // 連鎖は**必ず**見出しに出す。二人の名前が並ぶ行はこの街でいちばん物語になる。
   //   ただし quiet の連鎖 (もめ事) だけは別。数が多いので流すと開店/閉店を押し出すし、
@@ -8413,8 +8450,8 @@ function stepOutings(dtSec){
     const day=gameDay();
     news('life', `🍻 ${a.name} と ${b.name} が ${place} へ ${vj}`,
                  `${a.name} and ${b.name} ${ve} at the ${place}`);
-    CH.push(a, {day, icon:'🍻', ja:`${b.name} と ${place} へ ${vj}`, en:`${ve} with ${b.name}`});
-    CH.push(b, {day, icon:'🍻', ja:`${a.name} と ${place} へ ${vj}`, en:`${ve} with ${a.name}`});
+    CH.push(a, {day, icon:'🍻', w:b.name, ja:`${b.name} と ${place} へ ${vj}`, en:`${ve} with ${b.name}`});
+    CH.push(b, {day, icon:'🍻', w:a.name, ja:`${a.name} と ${place} へ ${vj}`, en:`${ve} with ${a.name}`});
     pushTalkLine(a.name, JA_HUD ? `${place} でも行く?` : `Fancy going to the ${place}?`);
     pushTalkLine(b.name, mid ? (JA_HUD ? 'いいね、途中で落ち合おう' : "Sure — let's meet halfway.")
                              : (JA_HUD ? 'いいね、行こう' : "Sure, let's go."));
@@ -8443,7 +8480,8 @@ function stepEvents(dtSec){
     if(!E) continue;
     applyEventFx(a, E);
     _evStat[E.id]=(_evStat[E.id]||0)+1;
-    CH.push(a, {day:gameDay(), icon:E.icon, ja:E.ja, en:E.en});
+    CH.push(a, {day:gameDay(), icon:E.icon, k:E.id, ja:E.ja, en:E.en});
+    if(DREAM_ON) DR.note(a, {kind:'event', id:E.id, day:gameDay(), label:`${E.icon} ${E.ja}`});
     // ★ 相手を巻き込む出来事なら、近くの誰かに「その続き」を起こす。
     //   一つの出来事から二人分の話が生まれるので、住民どうしが交わる。
     const mate = chainEvent(a, E, _evBuf);
@@ -8794,7 +8832,9 @@ function vecCandidates(a){
 
 // 欲求ベクトルの材料
 const _vecDes=new Float32Array(VEC.NC);
-function vecDesire(a){
+function vecDesire(a){ return VEC.desire(vecDesireInput(a), _vecDes); }
+// 欲求ベクトルの材料だけ (B 層の方策 bpol.js も同じものを生の状態として見る)
+function vecDesireInput(a){
   const tr=traitsOf(a), era=techEra();
   // 始業のずれ (アナログは人によってバラバラ、PC は揃う) と、夜型/朝型の個人差
   const spread=[1.5,0,1,1][era]||0;
@@ -8802,31 +8842,144 @@ function vecDesire(a){
   const nightOwl = TECH_ON && CITY && CITY.tech ? (techTraits(a).includes('night')?1.5:0) : 0;
   const chrono=(_vecHash(a.aid+':chrono')-0.5)*1.2 + nightOwl;
   const worker=!!a.work && !((a.def&&a.def.age!=null) && a.def.age<16);
-  return VEC.desire({
+  return {
     hunger:a.hunger||0, fatigue:a.fatigue||0, supply:a.supply||0, bored:a.bored||0, sick:a.sick||0,
     vn:vecState(a), hour:gameHour(), weekend:isWeekend(), era,
     worker, student:!!a.school, dutyShift:shift, chrono,
     traits:{curiosity:tr[0], sociability:tr[2], diligence:tr[3], thrift:tr[4], homebody:tr[7]},
-  }, _vecDes);
+  };
 }
 const vecIsNight = () => VEC.circadian(gameHour(), VEC.ERA_SLEEP_MID[techEra()]) > 0.35;
 
 // 1 人ぶんの決定。VEC_EVERY tick に 1 回だけ計算し、その間は同じ決定を返す
 //   (needOf は 1 人 1 tick に何度も呼ばれるので、毎回照合すると重い)
+// ── 意思決定 (B 層) の模倣学習 (src/bpol.js) ──
+//   B_RECORD=1 … vec の決定を「状態 + 候補 → 選んだ候補」として data/bpol/ に書く
+//                B_MODE=net と一緒なら DAgger (網で選んで暮らし、行き着いた場面に vec の答えを付ける)
+//   B_MODE=net … data/bpol.json の網で選ぶ。無ければ vec のまま
+// ★ どちらも無ければ vecDecide は従来とまったく同じ (B_ON が偽なら vecDesire を通る)。乱数は引かない。
+const B_RECORD = process.env.B_RECORD === '1';
+const B_MODE   = process.env.B_MODE === 'net' ? 'net' : 'vec';
+const B_ON     = B_RECORD || B_MODE === 'net';
+const B_EVERY  = Math.max(1, Math.round(envNum('B_EVERY', 100)));  // 続けた決定を何回に 1 回撮るか (変えた決定は全部)
+const B_MAX    = Math.max(1, Math.round(envNum('B_MAX', 20000)));
+const B_DIR    = process.env.B_DIR ? path.resolve(process.env.B_DIR) : path.join(__dirname, 'data', 'bpol');
+let _bRec=null, _bNet=null;
+const _bStat={n:0, agree:0, byKind:{}, expKind:{}, dsum:new Float64Array(VEC.NC)};
+function bpolInit(){
+  if(!B_ON) return;
+  if(B_MODE==='net'){
+    const mp=process.env.B_MODEL ? path.resolve(process.env.B_MODEL) : path.join(__dirname,'data','bpol.json');
+    try{ _bNet=BPOL.loadNet(mp);
+      // いまの行き先への上乗せ (bpol.js stick_bias) を試しに変えるとき。既定は学習時に選んだ値
+      if(process.env.B_STICK!=null) _bNet.stick=envNum('B_STICK', _bNet.stick); console.log(`[BPol] ${path.basename(mp)} OK  (学習 ${(_bNet.meta.trained_on||{}).n||'?'}件, 検証: 変えた決定の行き先 一致 ${(((_bNet.meta.trained_on||{}).val_acc||0)*100).toFixed(1)}%)`); }
+    catch(e){ console.warn(`[BPol] ${path.basename(mp)} を読めない → vec で選びます:`, e.message); _bNet=null; }
+  }
+  if(B_RECORD){
+    if(!VEC_ON){ console.warn('[BPol] B_RECORD は VEC=1 のときだけ (お手本が vec なので)'); return; }
+    const seed=+(process.env.SIM_SEED||CITY_SEED||0), dag=B_MODE==='net' && !!_bNet;
+    _bRec=new BPOL.Recorder(B_DIR, {max:B_MAX, prefix:process.env.B_TAG||`${dag?'d':''}s${seed}_${Date.now().toString(36)}`,
+      runMeta:Object.assign({seed, pop:NUM_AGENTS, start_era:TECH_START_ERA}, dag?{dagger:1}:{}),
+      meta:{expert:'VEC.match', every:B_EVERY, vec_every:VEC_EVERY, travel_w:VEC.TRAVEL_W, stick:VEC.STICK}});
+    process.on('exit', ()=>{ try{ _bRec.flush(); }catch(e){ console.error('[BPol] flush:', e.message); } });
+    console.log(`[BPol] 記録 ON${dag?' (DAgger)':''} → ${B_DIR} (行き先を変えた決定は全部、続けた決定は ${B_EVERY} 回に 1 回, 上限 ${B_MAX}件)`);
+  }
+}
+// vecDecide から: m は vec (お手本) の決定。網があれば網の選んだ候補で m を作り直して返す
+function bpolDecide(a, din, d, cands, vopt, m){
+  const tr=traitsOf(a);
+  const S=BPOL.stateFeatures(Object.assign({}, din, {traits:tr}));
+  if(_bRec && !_bRec.done && m.best){
+    // ★ **行き先を変えた決定は全部撮り、続けた決定は B_EVERY 回に 1 回だけ撮る。**
+    //   vec は約 1 秒ごとに選び直すが、99.5% は「いまの行き先を続ける」(STICK の上乗せ)。
+    //   均等に撮ると「続ける」だけで 99% 当たり、網は何も学ばない (実測: 学んだ欲求に性格の差がほぼ出なかった)。
+    //   学習側は 続ける/変える の重みを揃える (b_policy.ipynb)
+    const sw = m.best.key!==vopt.current;
+    a._bN=(a._bN||0)+1;
+    if(sw || a._bN%B_EVERY===0){
+      const C=new Float32Array(cands.length*BPOL.C_DIM);
+      for(let k=0;k<cands.length;k++) BPOL.candFeatures(cands[k], vopt.current, C, k*BPOL.C_DIM);
+      // 各候補の点は VEC.match が k._s に残している (この直後に網が選び直すと選んだ 1 つだけ上書きされるので、先に写す)
+      _bRec.add(S, C, cands.indexOf(m.best), [_bRec.agentNo(a.aid), stepCount, cands.length, din.era, sw?1:0],
+                cands.map(k=>k._s), d);
+      if(_bRec.total%5000===0 || _bRec.done) console.log(`[BPol] 記録 ${_bRec.total}/${B_MAX}`);
+    }
+  }
+  if(!_bNet || !cands.length) return m;
+  const {index, D}=BPOL.choose(_bNet, S, cands, vopt.current);
+  const pick=cands[index];
+  _bStat.n++; if(pick===m.best) _bStat.agree++;
+  _bStat.byKind[pick.kind]=(_bStat.byKind[pick.kind]||0)+1;
+  if(m.best) _bStat.expKind[m.best.kind]=(_bStat.expKind[m.best.kind]||0)+1;
+  for(let c=0;c<VEC.NC;c++) _bStat.dsum[c]+=D[c]-d[c];
+  if(pick===m.best) return m;
+  // 選んだ候補 1 つで照合し直す = 寄与 (contrib)・満たされ方 (fit) が網の選んだ場所のものになる
+  return VEC.match(d, [pick], vopt);
+}
+function bpolReport(){
+  if(!_bNet) return;
+  const n=Math.max(1,_bStat.n), pc=o=>Object.fromEntries(Object.entries(o).map(([k,v])=>[k,+(v/n*100).toFixed(1)]));
+  console.log('[BPolJSON] '+JSON.stringify({decisions:_bStat.n, agree:+(_bStat.agree/n).toFixed(4),
+    kinds:pc(_bStat.byKind), expertKinds:pc(_bStat.expKind),
+    // 学んだ欲求ベクトルと vec の欲求ベクトルの差の平均 (チャンネル別)。網が何を強く/弱く欲しがるか
+    desireBias:Object.fromEntries(VEC.CH.map((c,i)=>[c.id, +(_bStat.dsum[i]/n).toFixed(3)]))}));
+}
+
 let _vecUnmetTalkAt=0;
 function vecDecide(a){
   if(a._vec && (_simTicks - a._vecAt) < VEC_EVERY && a._vecAt<=_simTicks) return a._vec;
-  const d=vecDesire(a);
+  const din=B_ON ? vecDesireInput(a) : null;
+  const d=din ? VEC.desire(din, _vecDes) : vecDesire(a);
   const cands=vecCandidates(a);
   const tr=traitsOf(a);
-  const m=VEC.match(d, cands, {current:a.lastVecKey, fatigue:a.fatigue||0, thrift:tr[4]});
+  const vopt={current:a.lastVecKey, fatigue:a.fatigue||0, thrift:tr[4]};
+  let m=VEC.match(d, cands, vopt);
+  if(B_ON) m=bpolDecide(a, din, d, cands, vopt, m);   // B 層の方策: 記録 / 学んだ網で選び直す
   m.desire=Float32Array.from(d);
+  if(VEC_WHY) a._vecWhy=vecWhy(a, d, cands, vopt, m);
   m.need=VEC.needOf(m, vecIsNight());
   m.unmetCh=VEC.unmetChannel(d, cands);
   a._vec=m; a._vecAt=_simTicks;
   // 叶わなかった欲求を記録する (街の需要と起業の種)
   if(CITY && !MW.isIndoors(a) && VEC.isUnmet(m)) vecNoteUnmet(a, m);
   return m;
+}
+// ── 選択の決め手 (TRACE_FILE のときだけ。tools/trace_viz/b_town.py が読む) ──
+//   VEC.match の点を項ごとに分け、「その項が無かったら別の所へ行ったか」を項ごとに数える。
+//     fit   … 欲求 × その場所で満たせるもの (Σ w·D·A)       trav … 移動の手間 (距離 × 疲れ)
+//     thr   … 値段 (倹約家ほど効く)                         pref … 行きつけ (VEC_FAM × prefOf)
+//     taste … 見た目の好み (fam − pref)                     jit  … 人と日による揺らぎ
+//     stick … いま向かっている所を続ける上乗せ
+//     agglo … pref のうち集積の利益 (ホテリング) の分の**見積り**。prefOf は来店の評価
+//             (近さ + 集積 − 混雑) の移動平均なので、集積の分は「行ったことのある店なら
+//             VEC_FAM × aggloBonus まで入っている」とみなす (収束していれば正確、上限の見積り)
+// ★ 読むだけ。乱数も住民の状態も触らない (_vecWhy の印だけ)。cands の _s は VEC.match が付けたもの
+const VEC_WHY = !!process.env.TRACE_FILE && process.env.TRACE_WHY !== '0';
+const _WHY_TERMS=['trav','thr','pref','taste','agglo','jit','stick'];
+function vecWhy(a, d, cands, vopt, m){
+  if(!m.best || !cands.length) return null;
+  const T=new Map();
+  for(const k of cands){
+    let fit=0; for(let c=0;c<VEC.NC;c++) fit+=VEC.CH[c].w*d[c]*k.A[c];
+    const trav=-VEC.TRAVEL_W*k.dist*(0.6+(vopt.fatigue||0));
+    const stick=k.key===vopt.current ? VEC.STICK : 0, jit=k.jit||0, fam=k.fam||0;
+    const pref=k.kind==='place' ? VEC_FAM*prefOf(a, k.key) : 0;
+    let agglo=0;
+    if(k.kind==='place' && a.pref && a.pref[k.key]){ try{ agglo=VEC_FAM*aggloBonus(k.r, k.c); }catch(e){} }
+    T.set(k, {fit, trav, thr:k._s-fit-trav-fam-jit-stick, pref, taste:fam-pref, agglo, jit, stick});
+  }
+  const argmax=drop=>{ let b=null, bs=-Infinity; for(const k of cands){ const v=k._s-(drop?T.get(k)[drop]:0); if(v>bs){bs=v;b=k;} } return b; };
+  let s2=null, v2=-Infinity;
+  for(const k of cands) if(k!==m.best && k._s>v2){ v2=k._s; s2=k; }
+  const r3=v=>Math.round(v*1000)/1000, tb=T.get(m.best);
+  const [c1]=VEC.topChannels(m.contrib);
+  return {dest:[m.best.r, m.best.c], ch:c1>=0?VEC.CH[c1].id:null, n:cands.length,
+    s:r3(m.score), margin:s2?r3(m.score-v2):null, alt:s2?(s2.kind==='place'?s2.typeName:s2.kind):null,
+    t:Object.fromEntries(Object.entries(tb).map(([k,v])=>[k, r3(v)])),
+    flip:_WHY_TERMS.filter(x=>argmax(x)!==m.best),
+    // その項が無ければ行っていた先 (同じ種類の別の店に変わっただけか、行く種類ごと変わったか)
+    flipTo:Object.fromEntries(_WHY_TERMS.map(x=>[x, argmax(x)]).filter(([,k])=>k!==m.best)
+      .map(([x,k])=>[x, k.kind==='place' ? k.typeName : k.kind]))};
 }
 function vecKey(m){ return m && m.best ? m.best.key : 'none'; }
 function vecPlaceName(m, ja){
@@ -9173,6 +9326,10 @@ function traitsOf(a){
   t[5]=Math.max(0,Math.min(1, d.enterprise!=null?d.enterprise:mix('enterprise',0.3)));
   t[6]=Math.max(0,Math.min(1, d.honesty!=null?d.honesty:mix('honesty',0.7)));
   t[7]=mix('homebody',  0.3+0.45*old);                    // 出不精
+  // 夜の振り返り (dreamer.js) で育ったずれを足す。土台 (上の値) は変えない。
+  //   ずれが動いた晩は dreamDaily が a._traits を捨てるので、ここで組み直される。
+  const dr=DREAM_ON ? DR.driftOf(a) : null;
+  if(dr) for(let k=0;k<8;k++) t[k]=Math.max(0, Math.min(1, t[k]+dr[k]));
   a._traits=t;
   return t;
 }
@@ -10521,6 +10678,11 @@ function maybeClose(day){
     const mean=peers.length?peers.reduce((x,y)=>x+y,0)/peers.length:0;
     if(mean<=0){ skipMean++; continue; }
     if(shopHealth(st)>=mean*CLOSE_FRAC){ skipHealth++; continue; }
+    // 何で潰れたかを残す (築日数・健全度・同業平均)。新しい店は ema が 0 から始まるので、
+    // 築浅の店がここに並ぶなら「客が来ない」のか「平均に追いつく前に切られた」のかを見分けられる
+    console.log(`[Close] 閉店 ${BLDG_TYPES[st.typeIdx].label} (${st.r},${st.c}) 築${day-(st.born||0)}日 `
+      + `健全度${shopHealth(st).toFixed(2)} (ema${st.ema.toFixed(2)} 来客累計${st.visits||0}) `
+      + `/ 同業${peers.length}軒の平均${mean.toFixed(2)} × ${CLOSE_FRAC.toFixed(2)}`);
     closeShop(st, day); closed++;
   }
   // 「一軒も潰れない」ときに何が効いているのかは外から見えないので、内訳を出す。
@@ -11795,8 +11957,12 @@ function onFriend(a, b){
   const day=gameDay();
   // 来歴には**必ず両方に**残す。ニュースは1日の上限で間引かれるが、
   // 「誰と友達になったか」は本人の一生の話なので落とさない。
-  CH.push(a, {day, icon:'🤝', mark:true, ja:`${b.name} と友達になった`, en:`became friends with ${b.name}`});
-  CH.push(b, {day, icon:'🤝', mark:true, ja:`${a.name} と友達になった`, en:`became friends with ${a.name}`});
+  CH.push(a, {day, icon:'🤝', mark:true, w:b.name, ja:`${b.name} と友達になった`, en:`became friends with ${b.name}`});
+  CH.push(b, {day, icon:'🤝', mark:true, w:a.name, ja:`${a.name} と友達になった`, en:`became friends with ${a.name}`});
+  if(DREAM_ON){   // had = この友達より前にいた友達の数 (何人目か)
+    DR.note(a, {kind:'friend', day, had:SOC.degreeOf(a)-1, label:`🤝 ${b.name}`});
+    DR.note(b, {kind:'friend', day, had:SOC.degreeOf(b)-1, label:`🤝 ${a.name}`});
+  }
   if(day!==_friendNewsDay){ _friendNewsDay=day; _friendNewsN=0; }
   const viewer = a.viewer || b.viewer;
   if(!viewer && _friendNewsN>=FRIEND_NEWS_PER_DAY) return;
@@ -11843,8 +12009,9 @@ function stepDebts(day){
         const amt=SOC.repay(SOC_STATE, lender, k, e.debt);
         borrower.cash-=amt; lender.cash=(lender.cash||0)+amt;
         paid++;
-        CH.push(lender, {day, icon:'🧾', ja:`${borrower.name} が ${Math.round(amt)} 返してくれた`,
+        CH.push(lender, {day, icon:'🧾', w:borrower.name, ja:`${borrower.name} が ${Math.round(amt)} 返してくれた`,
                          en:`${borrower.name} paid back ${Math.round(amt)}`});
+        if(DREAM_ON) DR.note(lender, {kind:'repaid', day, label:`🧾 ${borrower.name}`});
         continue;
       }
       // 返ってこない日が積み上がる
@@ -11864,8 +12031,12 @@ function onFeud(a, b){
   if(!CITY) return;
   CITY.stats.feuds=(CITY.stats.feuds||0)+1;
   const day=gameDay();
-  CH.push(a, {day, icon:'💢', mark:true, ja:`${b.name} と険悪になった`, en:`fell out with ${b.name}`});
-  CH.push(b, {day, icon:'💢', mark:true, ja:`${a.name} と険悪になった`, en:`fell out with ${a.name}`});
+  CH.push(a, {day, icon:'💢', mark:true, w:b.name, ja:`${b.name} と険悪になった`, en:`fell out with ${b.name}`});
+  CH.push(b, {day, icon:'💢', mark:true, w:a.name, ja:`${a.name} と険悪になった`, en:`fell out with ${a.name}`});
+  if(DREAM_ON){
+    DR.note(a, {kind:'feud', day, label:`💢 ${b.name}`});
+    DR.note(b, {kind:'feud', day, label:`💢 ${a.name}`});
+  }
   if(day!==_feudNewsDay){ _feudNewsDay=day; _feudNewsN=0; }
   if(!(a.viewer||b.viewer) && _feudNewsN>=FEUD_NEWS_PER_DAY) return;
   _feudNewsN++;
@@ -12689,17 +12860,32 @@ function _noteVisit(a, st){
   }
 }
 
+// 振り返りの材料: 来店の採点を渡す。期待 (本人のいつもの外出) との比較は dreamer.js 側。
+// ★ 採点は learnFromVisit と**同じ 3 項** (近さ + 集積 − 混雑) で、どれも店と道の側で
+//   決まる。learnFromVisit は別の作業 (見た目の好み) が触っているので中には足さず、
+//   呼ぶ直前にここで同じ式を組む。式を変えるときは両方そろえること。
+function dreamVisit(a, st, pathLen){
+  if(!st || !CHOOSABLE(st.typeIdx)) return;
+  const key=prefKey(st), pe=a.pref && a.pref[key], first=!(pe && pe.n>0);
+  const crowd=Math.min(CROWD_MAX, (st.visitsToday||0)*CROWD_PER_VISIT);
+  const reward=Math.max(0, Math.min(1, 1 - (pathLen||8)/PREF_FAR)) + aggloBonus(st.r, st.c) - crowd;
+  DR.note(a, {kind:'visit', day:gameDay(), first, food:FOOD_IDX.includes(st.typeIdx),
+    reward, label:`${BLDG_TYPES[st.typeIdx].label}${first?' (初)':''} ${reward.toFixed(2)}`});
+}
+
 function onArrive(a, dest){
   // 着いた建物が本当に目的地だったか。map 版は地図を信じるので常に真、
   // vision 版 (Phase B) だけが見た目と照合する。偽なら割り込みが上がり、
   // HLP が選び直す。PERCEPT=off (既定) では走らせない = 既存挙動のまま。
   if(HLP_ON && PERCEPT_MODE!=='off' && a.optSpec) LLP.verifyArrival(a, dest, a.optSpec, hlpCtx());
   a.trips++;
+  if(WALK_EVAL) walkEvalArrive(a);
   cameraOnArrive(a, dest);   // 追跡中なら「着いた」を出して、ひと呼吸おいて次へ
   if(!CITY_EVOLVE || !CITY || !dest) return;
   const st=structAt(dest[0], dest[1]);
   if(!st) return;
   if(HLP_NET) _noteVisit(a, st);                     // ハイポリシーの観測 (来店の記憶)
+  if(DREAM_ON) dreamVisit(a, st, a.path?a.path.length:null);   // 行きつけを覚える**前**に (初めてかを見る)
   learnFromVisit(a, st, a.path?a.path.length:null);   // 行きつけを覚える
   if(st.state==='open'){
     st.visits++; st.visitsToday++;
@@ -12726,6 +12912,28 @@ function onArrive(a, dest){
   }
 }
 
+// ── 夜の振り返り (dreamer.js) ───────────────────────────────────────────────
+// 1日に溜まった「経験の結果」を住民ごとにまとめ、性格のずれを少し動かす。
+// 動いた人は traitsOf のキャッシュを捨てる (翌日の欲求から効く)。
+function dreamDaily(day){
+  let changed=0, contra=0, noted=0;
+  const moved={};
+  const center=DR.townCenter(agents);   // 人並みより良かった/悪かった分だけ動かす (dreamer.js)
+  for(const a of agents){
+    const r=DR.dream(a, day, center);
+    if(r.changed.length){ changed++; a._traits=null; }
+    contra+=r.contra.length;
+    for(const c of r.changed) moved[c.axis]=(moved[c.axis]||0)+c.delta;
+    for(const n of r.notes){
+      CH.push(a, {day, icon:'🌙', nt:true, ja:n.ja, en:n.en});   // 回数には数えない (/dream と resident で根拠つきで読める)
+      noted++;
+    }
+  }
+  const mv=Object.entries(moved).map(([k,v])=>`${k}${v>=0?'+':''}${v.toFixed(2)}`).join(' ');
+  console.log(`[Dream] Day${day+1} 性格が動いた ${changed}/${agents.length}人 矛盾${contra}件 来歴${noted}行`
+            + (mv?` | 合計 ${mv}`:''));
+}
+
 // ── 日次のまとめ ───────────────────────────────────────────────────────────
 function dailyRollover(day){
   if(!CITY || !CITY_EVOLVE) return;
@@ -12739,6 +12947,7 @@ function dailyRollover(day){
   rolloverVisits();                       // 先に EMA を更新してから閉店判定する
   if(SOCIAL_ON) SOC.dailyDecay(SOC_STATE, agents);   // 会わない相手との関係は薄れる
   stepDebts(day);                                   // 返済と取り立て (借金が恨みに育つ)
+  if(DREAM_ON) dreamDaily(day);                     // 夜の振り返り (返済・もめ事まで入れてから)
   const roads=promoteFootpaths(day);
   const roadsBack=decayRoads(day);        // 使われなくなった道は空き地へ戻す
   reclassRoads();                         // よく使われる道は太く、使われない道は路地へ
@@ -14078,7 +14287,10 @@ const UNSTICK_MODE = (process.env.UNSTICK_MODE==='release') ? 'release' : 'steer
 // persona_multi.onnx または必要なDINOv2が無いペルソナは、モデル未配備時にランダム化せず
 // stepAll() で pursuit へ安全フォールバックする。
 //const MOVE_MODE = (process.env.MOVE_MODE==='pursuit') ? 'pursuit' : 'pursuit';
-const MOVE_MODE = 'pursuit';
+// MOVE_MODE=bc だけは受け付ける: pursuit を真似た小さい CNN (data/bc_policy.onnx) で歩く。
+//   モデルが無い/読めないときは policy と同じく pursuit へ落ちる (stepAll の usePursuit)。
+//   ★ policy (DINOv2) は従来どおり選べないまま。既定はいままでと同じ 'pursuit'。
+const MOVE_MODE = process.env.MOVE_MODE==='bc' ? 'bc' : 'pursuit';
 // pursuit の per-tick 分割 (大きいほど**遅い**)。1意思決定ぶんの変位を何 tick に
 // 分けて消化するか。5 だと 0.25セル/tick で、見ている側が目で追うには速すぎた。
 // 8 で 0.625 倍 = 落ち着いて歩く速さになる。**歩行アニメの位相は「実際に進んだ
@@ -14407,16 +14619,29 @@ function stepNavigate(a){
   // pursuit は「にんじん」へ直進しようとするので、間に壁がある先読み点を狙うと
   // 角で引っかかって経路から外れる。見通せる範囲まで手前に寄せる。
   // 学習方策のときは観測(compass)を学習時と変えないため切り詰めない。
-  //   ★ **いまの経路点 (pathIdx) まで戻してよい。** 以前は pathIdx+1 で止めていたので、
-  //     角を曲がる直前 (いま (28,22) で、経路が (28,21)→(27,21) と折れる) には
-  //     斜め向こうの (27,21) を狙い続け、その直線は角の通れないセルを横切る。
-  //     人よけで向きが反対側に振れると「通れる向きが無い」で足が止まり、
-  //     引き直しても同じ経路なので抜けられなかった (2 日で 60 人中 50 人以上が数時間止まった)。
-  if(MOVE_MODE==='pursuit' || !hasUsablePolicy(a)){
-    while(ti > a.pathIdx && !lineOfSight(a.x, a.y, a.path[ti][0]+0.5, a.path[ti][1]+0.5)) ti--;
+  // ★ bc は**切り詰める側**。お手本 (pursuit) を記録したときの compass がこの
+  //   切り詰めた点を指しているので、ここで変えると学習時と観測がズレる。
+  //   ★ 見通しは**歩道へずらした実際の点**に対して、歩くときと同じ細かさで確かめる。
+  //     セル中心どうしを 0.25 セル刻みで見ていた頃は角の切り欠きを見逃し、先読み点への
+  //     直線が建物の角を横切っていた。住民は壁際で「通れる向き」を探して左右にぶれ、
+  //     足を止めて向き直ってばかりいた (実測: 向き直りの大半が先読み点への直線が壁)。
+  //   ★ 目的地の建物そのものは狙わない (玄関 = 1 つ手前の点を狙う)。建物セルは通れないので、
+  //     中心への直線は角に当たって向き直りを繰り返す (実測: 向き直りの 30% が最終区間)。
+  //     到着は「玄関のセルに入ったか」(MW.hasArrived) なので、玄関を狙えば足りる。
+  //   ★ 見通せる点が無ければ、いま向かっている点 (pathIdx) まで寄せる。経路は 4 近傍なので、
+  //     隣のセルの点への直線は 2 セルの長方形の中に収まり、必ず通れる。
+  if(MOVE_MODE==='pursuit' || MOVE_MODE==='bc' || !hasUsablePolicy(a)){
+    const L=a.path.length, last=a.path[L-1];
+    if(L>=2 && ti===L-1 && MAP[last[0]][last[1]]===BUILDING && ti>a.pathIdx) ti--;
+    for(;;){
+      a.gx=a.path[ti][0]+0.5; a.gy=a.path[ti][1]+0.5;
+      sidewalkCarrot(a, ti);
+      if(ti<=a.pathIdx || lineOfSight(a.x, a.y, a.gx, a.gy, 12)) break;
+      ti--;
+    }
+  }else{
+    a.gx=a.path[ti][0]+0.5; a.gy=a.path[ti][1]+0.5;
   }
-  const [tr,tc]=a.path[ti];
-  a.gx=tr+0.5; a.gy=tc+0.5;
   // navigate 中は全区間で z(目的タイプ one-hot) を立てる。
   // 学習側の「z-set = 目標追従レジーム(探索報酬を止め接近報酬を優先)」に一致させ、
   // compass の先読み点を確実に追わせる。道中で z=0 に落とすと徘徊レジームに戻り目的地へ向かわない。
@@ -14437,6 +14662,7 @@ function stepNavigate(a){
   // 障害物の周りを回り続けている住民は毎tick動いているので stall では捕まらない。
   if(a.stall>=REPLAN_STALL || noProgress(a, dlast)){
     a.stall=0; a.bestD=null; a.noProg=0;   // 連続再計画(毎tick BFS)を防ぐ
+    if(WALK_EVAL) _wev.replans++;
     // 引き直しても抜けられない = その行き先に固執しても堂々巡りになる。行き先ごと変える。
     // ただし rally (集合命令) は命令が優先なので諦めず引き直し続ける。
     if((a.replans=(a.replans||0)+1) > MAX_REPLAN && !a.rally){ enterWander(a); return false; }
@@ -14448,9 +14674,9 @@ function stepNavigate(a){
 
 // (x0,y0)-(x1,y1) の間が通行可能セルだけで繋がっているか。終点セル自体は建物でもよい
 // (玄関に着く経路の最終点が建物セルのため)。
-function lineOfSight(x0, y0, x1, y1){
+function lineOfSight(x0, y0, x1, y1, perCell){
   const er=Math.floor(x1), ec=Math.floor(y1);
-  const n=Math.ceil(Math.hypot(x1-x0, y1-y0)*4);
+  const n=Math.ceil(Math.hypot(x1-x0, y1-y0)*(perCell||4));   // 1 セルあたりの標本数
   for(let i=1;i<=n;i++){
     const r=Math.floor(x0+(x1-x0)*i/n), c=Math.floor(y0+(y1-y0)*i/n);
     if(r<0||r>=GRID||c<0||c>=GRID) return false;
@@ -14661,6 +14887,7 @@ function initAgents(S){
       if(sv.o && structAt(sv.o[0],sv.o[1])){ a.owns=[...sv.o]; restored++; }
       if(sv.r && SOCIAL_ON){ SOC.restoreAgent(a, sv.r); rels++; }
       if(sv.e && ECON_ON) ECO.restoreAgent(a, sv.e);
+      if(sv.dx && DREAM_ON){ DR.restore(a, sv.dx); a._traits=null; }
       if(sv.sn && applyAgentSnap(a, sv.sn)) snapped++;
     }
     if(snapped) console.log(`[City] ${snapped}人の居場所と体調を復元 (分岐はここから始まる)`);
@@ -14779,7 +15006,13 @@ function addTrail(S,agent){
 //     (sidewalk_bonus x WALK_PREF) を入れてある。そちらが効くようになれば
 //     この補正は無くても歩道を歩くようになるので、WALK_SIDEWALK=0 で切れる。
 const WALK_SIDEWALK = process.env.WALK_SIDEWALK !== '0';
-const SIDEWALK_PULL = envNum('SIDEWALK_PULL', 0.25);   // 1 tick で詰める割合
+// 1 tick で詰める割合。★ 0.25 では舵 (車道の中心を狙っていた先読み点) に負けて、道路上に居る
+//   時間の約 3 割が車道だった。先読み点を歩道に置いたうえで 0.6 にすると 9 割が歩道になる
+//   (1日・100人で 0.12→59% / 0.25→67% / 0.5→85% / 0.8→92%。到着率は変わらず 0.90)。
+const SIDEWALK_PULL = envNum('SIDEWALK_PULL', 0.6);
+// 1 tick に横へずらす量の上限 (セル)。ほぼ一歩 (歩幅 約0.16)。反対側の歩道へ移るとき、
+// 強い寄せで一瞬で横滑りして見えないように (0.08 だと寄せ切れず歩道 76%、0.15 で 84%)。
+const SIDEWALK_PULL_MAX = envNum('SIDEWALK_PULL_MAX', 0.15);
 
 function pullToSidewalk(a){
   if(!WALK_SIDEWALK || !CITY || !CITY.roadClass) return;
@@ -14792,15 +15025,51 @@ function pullToSidewalk(a){
   const fu=a.y-c, fv=a.x-r;                       // fu=列方向 fv=行方向
   if(RD.groundKind(ROAD, cls, mask, fu, fv, MW)!==RD.GROUND.ROADWAY) return;
   const off=RD.sidewalkOffset(cls);
+  // どちらの歩道へ寄せるか。先読み点 (sidewalkCarrot が歩道へずらした点) がある側を優先する。
+  //   ★ 「近いほうの歩道」だけで決めると、反対側の歩道へ渡ろうとしている人が道の中央を
+  //     越えるまで元の側へ引き戻され、舵と綱引きになって車道の中ほどを歩き続ける。
+  //   先読み点が道の中心線の上 (ずらしていない) なら従来どおり近いほう。
+  const side=(f, g, base)=>{ const d=g-(base+0.5); return Math.abs(d)>0.1 ? (d<0) : (f<0.5); };
   if(mask & 5){                                   // 南北の道 → 列方向へ寄せる
-    const t=(fu<0.5 ? 0.5-off : 0.5+off);
-    a.y+=((c+t)-a.y)*SIDEWALK_PULL;
+    const t=(side(fu, a.gy, c) ? 0.5-off : 0.5+off);
+    a.y+=Math.max(-SIDEWALK_PULL_MAX, Math.min(SIDEWALK_PULL_MAX, ((c+t)-a.y)*SIDEWALK_PULL));
   }else if(mask & 10){                            // 東西の道 → 行方向へ寄せる
-    const t=(fv<0.5 ? 0.5-off : 0.5+off);
-    a.x+=((r+t)-a.x)*SIDEWALK_PULL;
+    const t=(side(fv, a.gx, r) ? 0.5-off : 0.5+off);
+    a.x+=Math.max(-SIDEWALK_PULL_MAX, Math.min(SIDEWALK_PULL_MAX, ((r+t)-a.x)*SIDEWALK_PULL));
   }
   a.x=Math.max(0.01, Math.min(GRID-0.01, a.x));
   a.y=Math.max(0.01, Math.min(GRID-0.01, a.y));
+}
+
+// 経路の先読み点を**歩道帯の上**に置く。
+//   ★ 以前は道路セルの中心 = 車道の真ん中を狙わせ、pullToSidewalk が座標だけを毎tick
+//     横へ引き戻していた。舵と補正の綱引きになり、車道の中央寄りを斜めに歩いたり、
+//     補正の効かない交差点を真ん中で突っ切ったりしていた。狙いそのものを歩道に置けば
+//     舵が最初から歩道を向くので、補正は小さな誤差を詰めるだけになる。
+//   ★ 側は「進行方向の左」(walk.js の keepSide と同じ側)。向かいから来る人は反対側の
+//     歩道を歩くので、自然に流れが分かれる。
+//   ★ 角では入る向きと出る向きの両方の左へずらす。左折なら内側の角、右折なら外側の角を
+//     回るので、歩道を伝って曲がる形になる。交差点の中も同じ規則で、歩道の延長
+//     (横断歩道のある位置) を渡る。
+//   ★ 最終点 (目的地の建物) と歩行者専用路 (全面が歩道) と道路以外はずらさない。
+//   MOVE_MODE=bc はこの点を compass として見るので、学習データもこの規則で撮ること。
+const WALK_SIDEWALK_GOAL = process.env.WALK_SIDEWALK_GOAL !== '0';
+function sidewalkCarrot(a, ti){
+  if(!WALK_SIDEWALK || !WALK_SIDEWALK_GOAL || !CITY || !CITY.roadClass) return;
+  const p=a.path;
+  if(ti>=p.length-1) return;
+  const [r,c]=p[ti];
+  if(MAP[r][c]!==ROAD) return;
+  const cls=CITY.roadClass[r*GRID+c];
+  if(cls===RD.PATH) return;
+  const nx=p[ti+1], pv=ti>0 ? p[ti-1] : null;
+  const dxo=nx[0]-r, dyo=nx[1]-c;
+  const dxi=pv ? r-pv[0] : dxo, dyi=pv ? c-pv[1] : dyo;
+  // 進行方向 (dx,dy) の左は (dy,-dx) (th を減らす側 = walk.js の keepSide=-1)
+  const ks=-Math.sign(WALK_CFG.keepSide||-1);
+  const sx=Math.sign(ks*(dyi+dyo)), sy=Math.sign(-ks*(dxi+dxo));
+  const off=RD.sidewalkOffset(cls);
+  a.gx+=sx*off; a.gy+=sy*off;
 }
 
 function passableToward(x, y, th, move){
@@ -14859,7 +15128,9 @@ const WALK_CFG = Object.assign({}, WALK.DEFAULTS, {
   keepSide:  envNum('WALK_KEEP_SIDE', WALK.DEFAULTS.keepSide),
   keepGain:  envNum('WALK_KEEP_GAIN', WALK.DEFAULTS.keepGain),
   slowMin:   envNum('WALK_SLOW_MIN',  WALK.DEFAULTS.slowMin),
-  turnSlow:  envNum('WALK_TURN_SLOW', WALK.DEFAULTS.turnSlow),
+  turnFree:  envNum('WALK_TURN_FREE', WALK.DEFAULTS.turnFree),
+  pivotRate: envNum('WALK_PIVOT_RATE', WALK.DEFAULTS.pivotRate),
+  searchMax: envNum('WALK_SEARCH_MAX', WALK.DEFAULTS.searchMax),
   carTtc:    envNum('WALK_CAR_TTC',   WALK.DEFAULTS.carTtc),
   turnRate:  envNum('WALK_TURN_RATE', WALK.DEFAULTS.turnRate),
 });
@@ -14909,10 +15180,32 @@ function computeWalkAux(a){
 // 自然な歩行。向きと速度を決めて a に書き、行動 0 (前進) を返す。
 //   ★ 待っているときは stall を進めない。足を止めているのは詰まりではないので、
 //     ここを混同すると「縁石で待つ → 詰まり判定 → 経路引き直し」で永久に渡れなくなる。
-function naturalWalk(a, move, rot){
+// ── 歩き方のスキル (D 層の「スキルの種類」) ──
+//   walk   … ふつうに歩く
+//   carry  … 荷物を担いで運ぶ (配達員が箱を持っている間)。人との間を広くとり、曲がり方を穏やかにし、急がない
+//   stroll … 散歩・ウィンドウショッピングなど、歩くこと自体が娯楽 (pastime の walk:true)。ゆっくり、人に道を譲る
+// ★ WALK_SKILLS=1 のときだけお手本 (naturalWalk) の歩き方が変わる。既定はどのスキルも walk と同じ歩き方
+//   (既定の挙動を変えないため)。D 層の方策 (MOVE_MODE=bc) は観測にスキルの種類を受け取り、
+//   1 つの方策ですべてのスキルを歩く (src/bc.js / colab/bc_walk_policy.ipynb)。
+// 「並んで歩く」はまだ無い: 誰と誰が連れ立つかを決める仕組み (B 層 / 社交) が先に要るため。
+const WALK_SKILLS = process.env.WALK_SKILLS === '1';
+const SKILLS = ['walk', 'carry', 'stroll'];
+const walkSkillOf = a => (a.deliv && a.deliv.box) ? 'carry' : (ptActive(a) && a.pastime && a.pastime.walk) ? 'stroll' : 'walk';
+const SKILL_CFG = {
+  walk:   {cfg:WALK_CFG, cap:1},
+  carry:  {cfg:Object.assign({}, WALK_CFG, {sepRange:WALK_CFG.sepRange*1.35, sepGain:WALK_CFG.sepGain*1.6,
+                                           turnRate:WALK_CFG.turnRate*0.75}), cap:envNum('WALK_CARRY_CAP', 0.8)},
+  stroll: {cfg:Object.assign({}, WALK_CFG, {sepGain:WALK_CFG.sepGain*1.25}), cap:envNum('WALK_STROLL_CAP', 0.65)},
+};
+
+// お手本の答え (向き・速さ・待つか) を出すだけで、a には何も書かない。
+//   naturalWalk と、DAgger の記録 (bc で歩いている人に「お手本ならどうしたか」を聞く) の両方がここを通る。
+//   近傍は neighborsClosest (乱数を引かない入口)、WALK.step も a を書き換えないので、聞くだけなら街は変わらない。
+function naturalWalkPlan(a, move, rot){
+  const sk = WALK_SKILLS ? SKILL_CFG[walkSkillOf(a)] : null, cfg = sk ? sk.cfg : WALK_CFG;
   // 社交用のランダムな近傍抽出ではなく、最も近い人を安定して拾う。
   // 混雑時にも目の前の相手を確実に避けられ、進行方向が tick ごとに揺れない。
-  SOC.neighborsClosest(SOC_STATE, a, _walkNear, WALK_NEAR_MAX, WALK_CFG.sepRange);
+  SOC.neighborsClosest(SOC_STATE, a, _walkNear, WALK_NEAR_MAX, cfg.sepRange);
   _walkCars.length=0;
   if(cars && cars.length){
     for(const c of cars){
@@ -14920,14 +15213,36 @@ function naturalWalk(a, move, rot){
         _walkCars.push(c);
     }
   }
-  const r=WALK.step(WALK_CFG, a, {
+  const r=WALK.step(cfg, a, {
     near:_walkNear, cars:_walkCars, move, rot,
     onRoadway:onRoadwayAt,
     passable:(x,y,th,d)=>passableToward(x,y,th,d),
   });
+  if(sk && sk.cap<1) r.speed=Math.min(r.speed, sk.cap);   // 急がない (運ぶ・散歩)
+  return r;
+}
+// 安全層 (BC_SHIELD): 方策の一歩が壁に掛かったとき、壁沿いに滑れる向きを返す (無ければ null)。
+//   回る側は方策が曲がった側。まっすぐを選んでいたら先読み点の側 (= お手本の dth の符号)。
+//   刻みと上限はお手本 (walk.js の 6) と同じ rot/2 刻みで rot×pivotRate まで。反対側は見ない
+//   (お手本も見ない。反対側へ逃がすと、壁の角で左右に振れて抜けられなくなる)。
+function bcShieldSlide(a, action, mv, rot){
+  const sg = action===1 ? -1 : action===2 ? 1
+           : (Math.sign(Math.atan2(Math.sin(Math.atan2(a.gy-a.y, a.gx-a.x)-a.th), Math.cos(Math.atan2(a.gy-a.y, a.gx-a.x)-a.th)))||1);
+  const lim=rot*WALK_CFG.pivotRate;
+  // 方策が曲がった側を先に、無ければ反対側も (片側だけだと取り消しが 1.7〜2.9 倍残った)
+  for(const s of [sg, -sg]) for(let t=rot*0.5; t<=lim+1e-9; t+=rot*0.5){
+    const h=a.th+s*t;
+    if(passableToward(a.x, a.y, h, mv)){ if(WALK_EVAL) _wev.shield.slid++; return h; }
+  }
+  if(WALK_EVAL) _wev.shield.held++;
+  return null;
+}
+function naturalWalk(a, move, rot){
+  const r=naturalWalkPlan(a, move, rot);
   a.th=(r.th+Math.PI*2)%(Math.PI*2);
   a.walkMul=r.speed;
   a.walkWait=r.wait;
+  a.walkPivot=!!r.pivot;             // その場で向き直っている (stepAll が詰まりに数えない)
   // 方策にも同じ信号を渡すため取っておく (buildAux が読む)
   a.crowdL=r.crowdL; a.crowdR=r.crowdR; a.carTtc=r.ttc; a.walkWhy=r.why;
   a.walkTick=stepCount;              // この tick は作り直さなくてよい印
@@ -14965,6 +15280,476 @@ function unstickAction(a, move, rot){
   return (L<=R) ? 1 : 2;                                          // 近い方の開いた向きへ
 }
 
+// ── 動作スキル (D 層) の模倣学習 ────────────────────────────────────────────
+// 住民の頭の D 層 (歩く・避ける) を、手書きの pursuit から**学習した小さい CNN** に
+// 置き換えるための記録と推論。やり方は behavioral cloning (PilotNet / Donkey Car と同じ):
+//   BC_RECORD=1  … pursuit で歩かせながら「目線の画像 + aux → pursuit が選んだ操作」を
+//                  data/bc/ に書く (src/bc.js)。学習は colab/bc_walk_policy.ipynb
+//   MOVE_MODE=bc … data/bc_policy.onnx で歩く。無ければ pursuit に落ちる
+// DINOv2 (ViT-S/14) の歩行方策は 100 人規模では重くて回らないので、ここが置き換わったら引退させる。
+//
+// ★ **記録と推論で観測を作る関数を 1 つにする (bcObserve)。** 学習側と実行側で世界が
+//   ずれると模倣が壊れる (過去に「通行判定の反転」「木が見える/見えない」で壊した)。
+//   画像は推論時もいったん uint8 に丸めてから /255 するので、学習時と 1 画素も違わない。
+// ★ どちらも観測は**tick の頭でまとめて**作る (bcPrefetch)。記録だけ loop の中で撮ると、
+//   loop で先に動いた住民の位置が 1tick ぶん違う絵になり、推論時の絵とずれる。
+// ★ 既定 (BC_RECORD も MOVE_MODE=bc も無し) では stepAll から bcPrefetch を**呼ばない**。
+//   await を 1 つ増やすだけでもマイクロタスクの順序が変わりうるので、挙動と乱数消費を
+//   一切変えないことを優先する。記録も推論 (argmax) も乱数を引かない。
+//   BC_RECORD=1 + MOVE_MODE=bc … **DAgger**。真似た住民を自分の判断で歩かせ、行き着いた場面に
+//                  「お手本ならどうしたか」(naturalWalkPlan に聞くだけ) をラベルとして付ける。
+//                  お手本の道だけで学ぶと、お手本が通らない場面 (壁を向いた・車道へはみ出した) で
+//                  どうすればいいかを一度も見ない。真似た住民はまさにそこへ迷い込むので、そこを撮り足す。
+const BC_RECORD = process.env.BC_RECORD === '1';
+const BC_DAGGER = BC_RECORD && MOVE_MODE === 'bc';
+const BC_ON     = BC_RECORD || MOVE_MODE === 'bc';
+const BC_EVERY  = Math.max(1, Math.round(envNum('BC_EVERY', 5)));      // 1 人を何 tick ごとに撮るか
+const BC_SKILL_EVERY = Math.max(1, Math.round(envNum('BC_SKILL_EVERY', 10)));   // 運ぶ・散歩の人 (WALK_SKILLS=1 のとき)
+const BC_MAX    = Math.max(1, Math.round(envNum('BC_MAX', 5000)));     // 上限サンプル数 (ディスク対策)
+const BC_SHARD  = Math.max(50, Math.round(envNum('BC_SHARD', 1000)));  // 1 ファイルの件数
+const BC_DIR    = process.env.BC_DIR ? path.resolve(process.env.BC_DIR) : path.join(__dirname, 'data', 'bc');
+const BC_IMG    = Math.max(16, Math.round(envNum('BC_IMG', 64)));      // 目線画像の一辺
+const BC_STOP   = envNum('BC_STOP', 0.05);    // 速度頭がこれ未満なら「止まっている」とみなす
+// 止まって向き直っている間は、前の tick と同じ向きへ回り続ける。反対側の logit がこれ以上大きいときだけ切り替える。
+//   ★ 真似た住民は tick ごとに左右を独立に決めるので、壁の正面のような左右がほぼ五分の場面で
+//     左右に揺れて抜けられない (向き直りの 62% が前 tick と逆向き。お手本は経路の側へ一貫して回り 22%)。
+//     お手本も回り始めた向きを (経路の側が変わらない限り) 続けるので、それに合わせる。0 で持続しない
+//   既定は「止まっている間は切り替えない」(∞)。歩き出せば記憶は消えるので、次に止まったときはまた選び直す。
+//   実測 (1日・100人・車なし、seed 4242 / 7。お手本の立ち往生 1.4 / 1.5%):
+//     0 → 立ち往生 5.9 / 5.5%  救出 233 / 210   2 → 2.1 / 2.8%  67 / 97
+//     4 → 1.4 / 1.6%  42 / 45                    ∞ → 0.9 / 0.9%  19 / 37 (引き直しも最少、到着率も同等以上)
+const BC_PIVOT_KEEP = envNum('BC_PIVOT_KEEP', Infinity);
+// 安全層 (shield)。方策の一歩が壁 (通れないセル) に掛かるときだけ、お手本 (walk.js の 6) と同じ
+// 「壁沿いに rot/2 刻みで pivotRate 倍まで余分に曲がって滑る」を試し、通れた向きで歩く。方策が曲がった側
+// (前進ならゴールの側) を先に、無ければ反対側も探す。どちらも無ければ今までどおりその一歩は取り消し
+// (壁への踏み出しに数える)。
+//   実測 (2日・100人、tools/bc-eval.js --shield。bc / 片側だけ / 両側。お手本は 15〜23):
+//     壁への踏み出し  seed 4242: 5,982 / 2,143 / 922   seed 7: 7,127 / 2,626 / 895   4242 車あり: 6,341 / 1,910 / 1,143
+//     立ち往生 %      1.26 / 1.06 / 0.87                 1.56 / 1.08 / 0.84             1.38 / 1.09 / 0.74
+//     救出            64 / 51 / 38                       72 / 46 / 44                   66 / 47 / 29
+//   到着率・歩道・速さ・人との接触はどれもお手本並みのまま。反対側へ曲げても左右に揺れる癖は戻らない (0〜0.2%)。
+//   車との接触は 0.25 / 0.26 / 0.30 (お手本 0.22) で、車は Math.random で湧くので run ごとの揺れの内
+//   ★ 壁への踏み出しの 99.6% は建物・木のすぐ隣で、6 割は「お手本なら壁沿いに滑っていた」所
+//     (TRACE_FILE + tools/trace_viz の d_viol)。64×64 の目線で壁との 0.1 セルの差を当てさせるより、
+//     実機のロボットの低レベル安全層と同じく地図で最後の一歩だけ確かめる方が素直。
+//   ★ 介入は _wev.shield に別に数える (WALK_EVAL)。**方策の実力はこちらで見る** (壁への踏み出しが
+//     減ったのは安全層のおかげで、方策が上手くなったわけではない)。乱数は引かない。MOVE_MODE=bc のときだけ効く
+const BC_SHIELD = process.env.BC_SHIELD === '1';
+// 起動直後は撮らない。湧いた直後の住民は向きがでたらめで、全員がその場で回頭する
+// (実測: 最初の 24tick は 前進0.3% / 右77%)。この偏りを数千件の中に混ぜないため。
+const BC_START  = Math.max(0, Math.round(envNum('BC_START', 200)));
+if(BC_DAGGER && !WALK_NATURAL)
+  console.warn('[BC] DAgger のお手本は naturalWalk だけ (WALK_NATURAL=0 では記録しません)');
+// aux の作り方。buildPersonaMeta に通せる persona meta と同じ鍵で書く (buildAux をそのまま使うため)。
+//   aux_dim=16 = compass3 + visited4 + social2 + obstacle3 + walk4。
+//   walk4 (crowd_left/right, car_ttc, curb_ahead) は naturalWalk が見ているものと同じ信号。
+//   ロジックだけが知っている情報があると、その挙動は模倣で再現できない (walk.js の約束)。
+//   compass は (gx,gy) = stepNavigate が置く経路の先読み点 (pursuit と同じく見通しで切り詰めた点)。
+const BC_AUX_SPEC = Object.freeze({
+  aux_dim:16, visit_radius:5, visit_window_ticks:2000,
+  social_range:8, social_fov_deg:120, social_los_samples:16,
+  obst_ray_max:3.0, obst_step:0.25, obst_off_deg:20, obst_blocks_buildings:false,
+});
+const BC_AUX_LAYOUT = {compass:3, visited:4, social:2, obstacle:3, walk:4};
+// 目線の描き方。persona の DINOv2 方策と**同じレイキャスタ** (renderFPImageCfg) を
+// BC_IMG 四方で直接引く (224 で描いてから縮めるより 12 倍軽い。列ごとのレイなので点サンプルの縮小と同じ)。
+//   floor_cast … 床を描く。歩道と車道の境 (縁石) が絵に出るので「車道の手前で待つ」を学べる
+//   agents     … 他の住民を描く。「人をよける」を aux の数値だけでなく画像からも学べるように
+function bcRenderSpec(){
+  return {w:BC_IMG, h:BC_IMG, fov_deg:60, floor_cast:true, agents:true, ray_max:FP_RAY_MAX,
+          sky_rgb:[...FP_SKY_RGB], floor_rgb:[...FP_FLOOR_RGB]};
+}
+// ── 動きの記録 (src/trace.js) ─────────────────────────────────────────────
+// 説明資料の俯瞰図・GIF を作るための素材。TRACE_FILE を付けたときだけ。乱数は引かない。
+//   TRACE_N=40          … 記録する住民の数 (agents の先頭から)
+//   TRACE_DAY=1 / TRACE_H0=7 / TRACE_H1=10 … 位置と経路を書く窓 (起動から何日目の何時〜何時)
+//   TRACE_EVERY=1       … 位置を何 tick おきに書くか
+//   TRACE_FPV=0 / TRACE_FPV_MAX=300 … 目線を記録する住民 (先頭からの番号) と枚数。-1 で記録しない
+const TRACE_FILE = process.env.TRACE_FILE ? path.resolve(process.env.TRACE_FILE) : null;
+let _trace=null, _traceHead=false;
+function traceTick(){
+  if(!_trace){
+    _trace=TRACE.create(TRACE_FILE, {n:envNum('TRACE_N',40), every:Math.max(1,envNum('TRACE_EVERY',1)),
+      fpvAgent:envNum('TRACE_FPV',0), fpvMax:envNum('TRACE_FPV_MAX',300)});
+    console.log(`[Trace] ${TRACE_FILE} に記録する`);
+  }
+  const d=gameDay()-(CITY?CITY.dayBase:0), h=gameHour();
+  const inWin = d===envNum('TRACE_DAY',1) && h>=envNum('TRACE_H0',7) && h<envNum('TRACE_H1',10);
+  if(inWin && !_traceHead){
+    _traceHead=true;
+    TRACE.header(_trace, {grid:GRID, map:MAP.map(row=>Array.from(row)),
+      roadClass:CITY&&CITY.roadClass?Array.from(CITY.roadClass):null,
+      structs:(CITY?CITY.structs:[]).filter(st=>st.state==='open').map(st=>[st.r,st.c,st.fp,st.typeIdx]),
+      types:BLDG_TYPES.map(b=>b.name), moveMode:MOVE_MODE, bMode:B_MODE||'vec',
+      lookahead:LOOKAHEAD, costRoad:COST_ROAD, costOffroad:COST_OFFROAD, costBldg:COST_BLDG,
+      solidBuildings:!!WORLD.solidBuildings});
+  }
+  const fcfg = bcCfg || bcCfgFromSpec(bcRenderSpec());
+  TRACE.tick(_trace, {k:stepCount, h, d, agents, inWin,
+    indoors:a=>MW.isIndoors(a),
+    vecKey:a=>a.lastVecKey||null,
+    vecKind:a=>a._vec&&a._vec.best?a._vec.best.kind:null,
+    vecType:a=>a._vec&&a._vec.best?a._vec.best.typeName:null,
+    vecWhy:a=>a._vecWhy||null,
+    who:a=>({name:a.name, traits:Array.from(traitsOf(a), v=>Math.round(v*100)/100), home:a.home||null,
+             work:a.work||null, school:a.school||null, age:(a.def&&a.def.age)||null}),
+    // いま実際に居る所 (lastVecKey は「最後に選んだ行き先」で、寝に帰る・閉店で出る等では書き換わらない)
+    //   H 自宅 / W 職場・学校 / P:型名 そのほかの建物 / O 屋外 (歩いている・玄関)
+    loc:a=>{
+      if(!MW.isIndoors(a)){
+        // 公園・広場は屋外で過ごす (vecHereA と同じ見分け方)。歩いているのとは分ける
+        if(a.mode==='hold' && a.linger && a.navDest){
+          const st=structAt(a.navDest[0], a.navDest[1]);
+          if(st) return 'P:'+BLDG_TYPES[st.typeIdx].name;
+        }
+        return 'O';
+      }
+      const [r,c]=a.indoors;
+      if(a.home && r===a.home[0] && c===a.home[1]) return 'H';
+      const w=a.school||a.work;
+      if(w && r===w[0] && c===w[1]) return 'W';
+      const st=structAt(r,c);
+      return st ? 'P:'+BLDG_TYPES[st.typeIdx].name : 'P:?';
+    },
+    day:()=>({pop:agents.length, shops:(CITY?CITY.structs:[]).filter(st=>st.state==='open')
+      .map(st=>[st.r, st.c, st.typeIdx, st.visits||0, st.born!=null?st.born:null])}),
+    act:a=>{ const o=_bcActs.get(a); return o?{act:o.act, speed:o.speed, turn:o.turn}:null; },
+    fpv:a=>{
+      const f=renderFPImageCfg(MAP, a, fcfg, agents), HW=fcfg.w*fcfg.h, img=new Uint8Array(HW*3);
+      for(let p=0;p<HW;p++){ img[p*3]=_bcQ(f[p]); img[p*3+1]=_bcQ(f[HW+p]); img[p*3+2]=_bcQ(f[2*HW+p]); }
+      return img;
+    }});
+}
+function traceClose(){ if(_trace) console.log(`[Trace] ${TRACE.close(_trace)} 行`); _trace=null; }
+function bcCfgFromSpec(s){
+  return {w:s.w, h:s.h, fov:s.fov_deg*Math.PI/180, floorCast:!!s.floor_cast, agents:!!s.agents,
+          rayMax:s.ray_max||FP_RAY_MAX, rayStep:FP_RAY_STEP, cell:[],
+          sky:s.sky_rgb.map(v=>v/255), floor:s.floor_rgb.map(v=>v/255)};
+}
+// 実際に使う描画と aux。推論時はモデルの meta に書かれたものを正とする (loadBcPolicy)。
+let bcSpec=null, bcCfg=null, bcAuxSpec=BC_AUX_SPEC, bcAuxMeta=null, bcSkills=null;
+// aux の次元 = buildAux の 16 + スキルの種類 (aux_spec.skills があるときだけ one-hot で後ろに足す)
+const bcAuxDim = () => bcAuxMeta.auxDim + (bcSkills ? bcSkills.length : 0);
+// 記録するときの aux の設定。WALK_SKILLS=1 ならスキルの種類も観測に入れる (お手本の歩き方がスキルで変わるので)
+const bcAuxSpecNow = () => WALK_SKILLS ? Object.assign({}, BC_AUX_SPEC, {skills:SKILLS}) : BC_AUX_SPEC;
+function bcSetup(spec, auxSpec){
+  bcSpec=spec; bcCfg=bcCfgFromSpec(spec);
+  bcAuxSpec=auxSpec; bcAuxMeta=buildPersonaMeta(auxSpec);
+  bcSkills=auxSpec.skills ? auxSpec.skills.slice() : null;
+}
+const _bcQ = v => v<=0 ? 0 : v>=1 ? 255 : Math.round(v*255);
+// 1 人ぶんの観測。**記録と推論の両方がここを通る。**
+function bcObserve(a){
+  const W=bcCfg.w, H=bcCfg.h, HW=W*H;
+  const f=renderFPImageCfg(MAP, a, bcCfg, agents);      // CHW [0,1]。共有バッファなのですぐ写す
+  const img=new Uint8Array(HW*3);
+  for(let p=0;p<HW;p++){ img[p*3]=_bcQ(f[p]); img[p*3+1]=_bcQ(f[HW+p]); img[p*3+2]=_bcQ(f[2*HW+p]); }
+  // buildAux は walk 観測を作るついでに a.crowdL などを書き換える (computeWalkAux)。
+  // 観測は「見るだけ」にしたいので、書き換わる 4 つを退避して戻す。
+  const sv0=a.crowdL, sv1=a.crowdR, sv2=a.carTtc, sv3=a.walkTick;
+  let aux=buildAux(a, bcAuxMeta);
+  a.crowdL=sv0; a.crowdR=sv1; a.carTtc=sv2; a.walkTick=sv3;
+  if(bcSkills){
+    const ax=new Float32Array(aux.length+bcSkills.length); ax.set(aux, 0);
+    const k=bcSkills.indexOf(walkSkillOf(a)); ax[aux.length+(k<0?0:k)]=1;
+    aux=ax;
+  }
+  return {img, aux, x:a.x, y:a.y, th:a.th};
+}
+
+// ── 記録 ──
+let _bcRec=null, _bcTexWarned=false;
+const _bcPending=new Map();     // この tick に撮った観測 (住民 → 観測)。ラベルは stepAll が付ける
+const _bcActs=new Map();        // MOVE_MODE=bc: この tick の操作 (住民 → {act, speed})
+function bcInitRecorder(){
+  if(!BC_RECORD || (BC_DAGGER && !WALK_NATURAL)) return;
+  if(BC_DAGGER && !bcSession){
+    // モデル無しだと全員 pursuit で歩く = ただのお手本の記録になり、DAgger の印と中身が食い違う
+    console.warn('[BC] DAgger はモデルが要る (MOVE_MODE=bc で読めなかった) → 記録しません');
+    return;
+  }
+  // DAgger は loadBcPolicy が meta の描画・aux で bcSetup 済み。**撮り足す絵は真似た住民が見ている絵**なので
+  // 作り直さない (既定値で作り直すと、古いデータと違う設定のモデルで撮ったときに食い違う)
+  if(!BC_DAGGER) bcSetup(bcRenderSpec(), bcAuxSpecNow());
+  const seed=+(process.env.SIM_SEED||CITY_SEED||0);
+  const tag=process.env.BC_TAG || `${BC_DAGGER?'d':''}s${seed}_${Date.now().toString(36)}`;
+  _bcRec=new BC.Recorder(BC_DIR, {h:bcCfg.h, w:bcCfg.w, auxDim:bcAuxDim(),
+    shardSize:BC_SHARD, max:BC_MAX, prefix:tag,
+    // dagger … 真似た住民が歩いた場面 (ラベルはお手本に聞いた答え)。policy … そのとき歩かせたモデル
+    runMeta:Object.assign({seed, cars:FAST_CARS, pop:NUM_AGENTS},
+                          BC_DAGGER ? {dagger:1, policy:path.basename(_bcModelPath)} : {}),
+    meta:{render:bcSpec, aux_spec:bcAuxSpec, aux_layout:bcSkills ? Object.assign({}, BC_AUX_LAYOUT, {skill:bcSkills.length}) : BC_AUX_LAYOUT,
+          walk_skills:WALK_SKILLS,
+          // 学習した方策を同じ歩幅で動かすための値。stepAll の pursuit 刻みと同じ
+          rot_per_tick:((personaMeta[PERSONA_DEFS[0].id]||{}).rotPerDecision||ROT_PER_DECISION_DEF)/PURSUIT_SUB,
+          pursuit_sub:PURSUIT_SUB, every:BC_EVERY, expert:WALK_NATURAL?'naturalWalk':'pursueAction',
+          // お手本の歩き方の設定。bc で動かすときの回頭の速さ (stepAll) もこれを使う
+          walk_cfg:{turnRate:WALK_CFG.turnRate, pivotRate:WALK_CFG.pivotRate, turnFree:WALK_CFG.turnFree,
+                    keepGain:WALK_CFG.keepGain, searchMax:WALK_CFG.searchMax},
+          sidewalk_goal:WALK_SIDEWALK_GOAL, sidewalk_pull:SIDEWALK_PULL,
+          world:WORLD.solidBuildings?'ALIGNED':'LEGACY'}});
+  // 早送りの最後は process.exit なので、書きかけの shard はここで必ず書く
+  process.on('exit', ()=>{ try{ _bcRec.flush(); }catch(e){ console.error('[BC] flush:', e.message); } });
+  console.log(`[BC] 記録 ON${BC_DAGGER?' (DAgger: '+path.basename(_bcModelPath)+' で歩かせる)':''} → ${BC_DIR} `
+    + `(${bcCfg.w}x${bcCfg.h} RGB + aux${bcAuxDim()}${bcSkills?' (スキル '+bcSkills.join('/')+' を含む)':''}, `
+    + `${BC_EVERY}tick ごと, 上限 ${BC_MAX}件, お手本=${WALK_NATURAL?'naturalWalk':'pursueAction'})`);
+}
+// お手本の答え lab = {th: 決めた向き, speed, wait, why, gait, learner?} をラベルにして 1 件書く。
+//   pursuit … stepAll の pursuit 分岐の直後 (お手本が実際に歩いた答え)
+//   DAgger  … bc 分岐の手前 (お手本に聞いただけの答え。learner = 真似た住民が実際に出した操作)
+// どちらも th0 (tick の頭で撮ったときの向き) からの変化を離散行動に丸める。
+const _bcDag={n:0, agree:0, spdErr:0, stopN:0, stopMiss:0};
+function bcRecordStep(a, ob, lab, rot){
+  const dth=Math.atan2(Math.sin(lab.th-ob.th), Math.cos(lab.th-ob.th));
+  const act=BC.labelFromTurn(dth, rot);
+  if(!_bcRec.add(ob.img, ob.aux, act, {
+    dth_rot:dth/rot,
+    // 前進の速度倍率。自然歩行は「曲がりながら進む」ので、ラベルが回頭でも実際の値を残す
+    speed: lab.speed==null?1:lab.speed,
+    wait: lab.wait?1:0, blocked: lab.why==='blocked'?1:0, navigate: a.path?1:0,
+    agent:_bcRec.agentNo(a.aid), tick:stepCount, x:ob.x, y:ob.y, th:ob.th, gait:lab.gait})) return;   // 上限の後
+  // DAgger: 真似た住民がお手本とどれだけ食い違っていたか。止まるべき所 (お手本の速さ<BC_STOP) で
+  // 止まらなかった割合が、壁への踏み出しの元
+  const L=lab.learner;
+  if(L){
+    const d=_bcDag, sp=lab.speed==null?1:lab.speed;
+    d.n++; if(L.act===act) d.agree++;
+    if(L.speed!=null){ d.spdErr+=Math.abs(L.speed-sp);
+      if(sp<BC_STOP){ d.stopN++; if(L.speed>=BC_STOP) d.stopMiss++; } }
+  }
+  const r=_bcRec;
+  if(r.total%1000===0 || r.done){
+    const pc=k=>(r.counts[k]/Math.max(1,r.total)*100).toFixed(1);
+    const d=_bcDag, dn=Math.max(1,d.n);
+    console.log(`[BC] 記録 ${r.total}/${BC_MAX}  前進${pc(0)}% 左${pc(1)}% 右${pc(2)}%`
+      + (d.n ? `  | 真似た住民とお手本: 操作一致 ${(d.agree/dn*100).toFixed(1)}%  速さの差 ${(d.spdErr/dn).toFixed(3)}`
+             + `  止まるべき所 ${d.stopN}件中 止まらず ${d.stopMiss}` : '')
+      + (r.done ? ' — 上限に達したので記録を止めます' : ''));
+  }
+}
+
+// ── 推論 ──
+let _bcModelPath=null;
+let bcSession=null, bcInImg='image', bcInAux='aux', bcOutLogits=null, bcOutSpeed=null, _bcErrLogged=false;
+let bcOutStop=null, bcStopThr=0.5, bcOutTurn=null;
+async function loadBcPolicy(){
+  if(MOVE_MODE!=='bc') return;
+  const mp=process.env.BC_MODEL ? path.resolve(process.env.BC_MODEL) : path.join(__dirname,'data','bc_policy.onnx');
+  const metaP=mp.replace(/\.onnx$/, '_meta.json');
+  _bcModelPath=mp;
+  if(!ort || !fs.existsSync(mp)){
+    console.warn(`[BC] ${ort?path.basename(mp)+' が無い':'onnxruntime が無い'} → pursuit で歩きます`);
+    return;
+  }
+  try{
+    const m=fs.existsSync(metaP) ? JSON.parse(fs.readFileSync(metaP,'utf8')) : {};
+    // 描画と aux は**学習データを撮ったときの設定**を使う (ノートブックが index.json から写す)。
+    // meta が無い古いモデルだけ既定値で動かす。
+    bcSetup(m.render||bcRenderSpec(), m.aux_spec||BC_AUX_SPEC);
+    if(bcSkills && !WALK_SKILLS) console.log('[BC] このモデルはスキルの種類 ('+bcSkills.join('/')+') を見る。お手本と比べるなら WALK_SKILLS=1');
+    if(!m.render) console.warn('[BC] meta に render が無い → 既定の描画で推論 (学習時とずれていないか確かめること)');
+    const sess=await ort.InferenceSession.create(mp, ORT_OPTS);
+    const ins=sess.inputNames, outs=sess.outputNames;
+    bcInImg=ins.find(n=>/im/i.test(n))||ins[0];
+    bcInAux=ins.find(n=>/aux/i.test(n))||ins[1];
+    bcOutLogits=outs.find(n=>/logit/i.test(n))||outs[0];
+    bcOutSpeed=outs.find(n=>/speed/i.test(n))||null;    // 速度頭は任意 (無ければ常に全速)
+    // 止まる頭も任意。あれば「止まる/歩く」はこちらで決め、速度頭は歩くときの速さだけを担う
+    //   (お手本の速さはほぼ 0 か全速の二択。速度 1 本で学ぶと迷う場面で 0.3 くらいに丸まり、
+    //    止まらずに壁へ踏み出す)。しきい値はノートブックが検証で選んで meta に書く
+    bcOutStop=outs.find(n=>/stop/i.test(n))||null;
+    // 曲がる量の頭も任意 (rot 単位)。お手本は 1tick に rot の 1〜4 倍曲がる (壁沿いに滑るときは歩きながら大きく)。
+    //   無ければ従来どおり速さから決める (足が遅いほど速く向き直る)
+    bcOutTurn=outs.find(n=>/turn/i.test(n))||null;
+    bcStopThr=process.env.BC_STOP_P!=null ? envNum('BC_STOP_P', 0.5) : (m.stop_threshold!=null ? +m.stop_threshold : 0.5);
+    const H=bcCfg.h, W=bcCfg.w, A=bcAuxDim();
+    await sess.run({[bcInImg]:new ort.Tensor('float32', new Float32Array(3*H*W), [1,3,H,W]),
+                    [bcInAux]:new ort.Tensor('float32', new Float32Array(A), [1,A])});
+    bcSession=sess;
+    console.log(`[BC] ${path.basename(mp)} OK  in=${bcInImg}(3x${H}x${W}),${bcInAux}(${A})  `
+      + `out=${bcOutLogits}${bcOutSpeed?','+bcOutSpeed:''}${bcOutStop?','+bcOutStop+'(≥'+bcStopThr+')':''}`
+      + `${bcOutTurn?','+bcOutTurn:''}`
+      + `  ${m.dummy?'(★ 配線確認用のモデル)':''}`);
+  }catch(e){
+    console.warn('[BC] 読み込み失敗 → pursuit で歩きます:', e.message);
+    bcSession=null;
+  }
+}
+
+// tick の頭で、記録する人 / 推論する人の観測をまとめて作る。推論は 1 回の run で全員ぶん。
+async function bcPrefetch(){
+  _bcPending.clear(); _bcActs.clear();
+  let rec = !!_bcRec && !_bcRec.done && stepCount>=BC_START;
+  if(rec && !rcTexReady){
+    // テクスチャ無しだと壁も木も描かれない (空と地面だけの絵) ので撮っても無駄
+    if(!_bcTexWarned){ console.warn('[BC] レイキャスタのテクスチャが無い → 記録しません'); _bcTexWarned=true; }
+    rec=false;
+  }
+  const inf = MOVE_MODE==='bc' && !!bcSession;
+  if(!rec && !inf) return;
+  const batch=[];
+  for(let i=0;i<agents.length;i++){
+    const a=agents[i];
+    if(a.atDoor || MW.isIndoors(a)) continue;           // この tick は歩かない人
+    // 人ごとに位相をずらして撮る (同じ tick に全員を撮ると 1 枚ごとの負荷が偏る)
+    // スキルの種類を撮るときは、運ぶ・散歩の人を BC_SKILL_EVERY tick ごとに多めに撮る (配達員は街に数人しか居ない)
+    const every = (bcSkills && walkSkillOf(a)!=='walk') ? BC_SKILL_EVERY : BC_EVERY;
+    const take = rec && (i+stepCount)%every===0;
+    if(inf){
+      // DAgger は推論に渡した絵をそのまま記録にも使う (真似た住民が見て判断した絵と 1 画素も違わない)
+      const ob=bcObserve(a);
+      batch.push([a, ob]);
+      if(take) _bcPending.set(a, ob);
+    }else if(take) _bcPending.set(a, bcObserve(a));
+  }
+  if(!batch.length) return;
+  const N=batch.length, H=bcCfg.h, W=bcCfg.w, HW=H*W, A=bcAuxDim();
+  const im=new Float32Array(N*3*HW), ax=new Float32Array(N*A);
+  for(let n=0;n<N;n++){
+    const g=batch[n][1].img, o=n*3*HW;
+    for(let p=0;p<HW;p++){ im[o+p]=g[p*3]/255; im[o+HW+p]=g[p*3+1]/255; im[o+2*HW+p]=g[p*3+2]/255; }
+    ax.set(batch[n][1].aux, n*A);
+  }
+  try{
+    const out=await bcSession.run({[bcInImg]:new ort.Tensor('float32', im, [N,3,H,W]),
+                                   [bcInAux]:new ort.Tensor('float32', ax, [N,A])});
+    const lg=out[bcOutLogits].data, sp=bcOutSpeed?out[bcOutSpeed].data:null, st=bcOutStop?out[bcOutStop].data:null;
+    const tn=bcOutTurn?out[bcOutTurn].data:null;
+    for(let n=0;n<N;n++){
+      // argmax。sampleLogits と違って乱数を引かないので、同じ種の pursuit と並べたときに
+      // 歩き方以外の乱数 (欲求・社交・事件) の流れが揃う (tools/bc-eval.js の前提)
+      const l0=lg[n*3], l1=lg[n*3+1], l2=lg[n*3+2];
+      let act = (l0>=l1 && l0>=l2) ? 0 : (l1>=l2 ? 1 : 2);
+      let speed = sp ? Math.max(0, Math.min(1, sp[n])) : null;
+      if(st && st[n]>=bcStopThr) speed=0;                // 止まって向き直る (速度 0 → 回頭は rot×pivotRate)
+      const a=batch[n][0], carTtc=batch[n][1].aux[14];
+      // 直前の tick も止まって向き直っていたら、その向きを続ける (BC_PIVOT_KEEP)。
+      //   車を待って止まっている (car_ttc<1) ときは向きを変えないのが正しいので触らない
+      if(BC_PIVOT_KEEP>0 && speed===0 && carTtc>=1 && a._bcPd && a._bcPdT===stepCount-1){
+        const keep=a._bcPd<0 ? 1 : 2, other=3-keep;
+        if(act!==keep && !(act===other && lg[n*3+other]-lg[n*3+keep]>=BC_PIVOT_KEEP)) act=keep;
+      }
+      _bcActs.set(a, {act, speed, carTtc, turn: tn ? Math.max(0, Math.min(WALK_CFG.pivotRate, tn[n])) : null});
+    }
+  }catch(e){
+    if(!_bcErrLogged){ console.warn('[BC] 推論失敗 → pursuit へ戻します:', e.message); _bcErrLogged=true; }
+    bcSession=null; _bcActs.clear();
+  }
+}
+
+// ── 歩き方の比較 (WALK_EVAL=1、tools/bc-eval.js が読む) ──────────────────────
+// 到着率・到着までの時間・立ち往生・人や車との接触を数える。**数えるだけ**で
+// 住民の状態にも乱数にも触らない (近傍は neighborsClosest = 乱数を引かない入口)。
+const WALK_EVAL = process.env.WALK_EVAL === '1';
+const WALK_EVAL_R   = envNum('WALK_EVAL_R', 0.3);     // 人どうしがこれより近い = 接触
+const WALK_EVAL_CAR = envNum('WALK_EVAL_CAR', 0.5);   // 車の中心からこれ以内 = 接触
+const _wev={ticks:0, walking:0, stalled:0, dist:0, started:0, arrived:0, tripT:[],
+            replans:0, unstick:0, sampWalk:0, personContacts:0, carContacts:0, viols0:null,
+            onRoad:0, sidewalk:0, crosswalk:0, roadway:0, roadwayXing:0, pivot:0, pivotFlip:0,
+            violWhy:{stop:0, slide:0, same:0}, violAfterStop:0, violFront:{bldg:0, tree:0, other:0}, violBc:0,
+            bySkill:{}, shield:{slid:0, held:0}};
+let _wevPlan=null;
+// bc で歩いた人が壁へ踏み出した (通れなかった) とき、同じ場面のお手本の答えで分ける。
+//   stop  … お手本なら足を止めて向き直っていた (止まる判定の取りこぼし)
+//   slide … お手本は歩き続けるが、向きが rot/2 以上違う (壁沿いに少し余分に曲がって滑っていた)
+//   same  … お手本もほぼ同じ向きで歩く (向きの丸め・歩幅の違いで弾かれた)
+function walkEvalViol(a, pth, rot){
+  const r=_wevPlan; if(!r) return;
+  _wev.violBc++;
+  const d=Math.abs(Math.atan2(Math.sin(r.th-a.th), Math.cos(r.th-a.th)));
+  _wev.violWhy[r.speed<BC_STOP ? 'stop' : d>=rot*0.5 ? 'slide' : 'same']++;
+  if(a._bcPrevStop) _wev.violAfterStop++;          // 止まって向き直った直後に歩き出して弾かれた
+  // 一歩先に何があったか (歩道は建物のすぐ脇)
+  const fx=Math.floor(a.x+Math.cos(a.th)*0.4), fy=Math.floor(a.y+Math.sin(a.th)*0.4);
+  const fc=(fx>=0 && fy>=0 && fx<GRID && fy<GRID) ? MAP[fx][fy] : null;
+  _wev.violFront[fc===BUILDING ? 'bldg' : fc===TREE ? 'tree' : 'other']++;
+}
+const _wevNear=[];
+function walkEvalTick(){
+  _wev.ticks++;
+  if(_wev.viols0==null) _wev.viols0=agents.reduce((s,a)=>s+(a.viols||0),0);   // 復元した街の分は数えない
+  const sample = (_wev.ticks%5)===0;                   // 接触は 5tick ごと (毎 tick は重い)
+  for(const a of agents){
+    if(MW.isIndoors(a) || a.atDoor || a.mode==='hold' || (a.talk && a.talk.until>simNow())
+       || (ptActive(a) && !a.pastime.walk)){ a._evx=null; a._evth=null; a._evPd=0; continue; }
+    _wev.walking++;
+    if(a.stall>=UNSTICK_STALL) _wev.stalled++;
+    // 向き直りの左右反転: 足を止めたまま前の tick と逆へ向き直った。迷って左右に揺れている印
+    //   (立ち往生の判定は回った角度の合計なので、揺れていても 1 周ぶん揺れるまで数えない)
+    if(a.walkPivot){
+      _wev.pivot++;
+      const dir=a._evth!=null ? Math.sign(Math.atan2(Math.sin(a.th-a._evth), Math.cos(a.th-a._evth))) : 0;
+      if(dir && a._evPd && dir!==a._evPd) _wev.pivotFlip++;
+      a._evPd=dir;
+    }else a._evPd=0;
+    a._evth=a.th;
+    const stepD = a._evx!=null ? Math.hypot(a.x-a._evx, a.y-a._evy) : 0;   // この tick に歩いた距離
+    // 道路の上で、歩道 / 横断歩道 / 車道 のどこを歩いているか (歩行者専用路は全面が歩道なので数えない)。
+    //   ★ **歩いた距離で数える。** tick の数で数えると、壁際 (= 歩道の上) で立ち往生している人が
+    //     歩道の割合を水増しする (直す前の pursuit は tick で 81% 歩道、距離では 6 割台だった)。
+    const wr=Math.floor(a.x), wc=Math.floor(a.y);
+    if(CITY && CITY.roadClass && wr>=0 && wc>=0 && wr<GRID && wc<GRID && MAP[wr][wc]===ROAD
+       && CITY.roadClass[wr*GRID+wc]!==RD.PATH){
+      const mask=RD.roadMask(MAP,wr,wc,ROAD);
+      const g=RD.groundKind(ROAD, CITY.roadClass[wr*GRID+wc], mask, a.y-wc, a.x-wr, MW);
+      _wev.onRoad+=stepD;
+      if(g===RD.GROUND.SIDEWALK) _wev.sidewalk+=stepD;
+      else if(g===RD.GROUND.CROSSWALK) _wev.crosswalk+=stepD;
+      else { _wev.roadway+=stepD; if(RD.maskDegree(mask)>=3) _wev.roadwayXing+=stepD; }
+    }
+    _wev.dist+=stepD;
+    // スキル別 (運ぶ・散歩・ふつう) の速さと、人との近さ
+    const skB=_wev.bySkill[walkSkillOf(a)] || (_wev.bySkill[walkSkillOf(a)]={walking:0, dist:0, samp:0, near:0});
+    skB.walking++; skB.dist+=stepD;
+    a._evx=a.x; a._evy=a.y;
+    // 新しい行き先 = 1 回の移動の始まり
+    const key=a.navDest ? a.navDest[0]+','+a.navDest[1] : null;
+    if(key && key!==a._evKey){ a._evKey=key; a._evT0=stepCount; _wev.started++; }
+    if(!sample) continue;
+    _wev.sampWalk++;
+    SOC.neighborsClosest(SOC_STATE, a, _wevNear, 4, WALK_EVAL_R);
+    for(const o of _wevNear) if(a.aid<o.aid && !MW.isIndoors(o)) _wev.personContacts++;
+    skB.samp++; for(const o of _wevNear) if(o!==a && !MW.isIndoors(o)) skB.near++;
+    for(const c of cars) if(Math.abs(c.x-a.x)<WALK_EVAL_CAR && Math.abs(c.y-a.y)<WALK_EVAL_CAR
+                            && Math.hypot(c.x-a.x, c.y-a.y)<WALK_EVAL_CAR){ _wev.carContacts++; break; }
+  }
+}
+function walkEvalArrive(a){
+  if(a._evT0==null) return;                            // 同じ到着の 2 回目 (onArrive は 2 度呼ばれることがある)
+  _wev.tripT.push(stepCount-a._evT0); _wev.arrived++;
+  a._evT0=null; a._evKey=null;
+}
+function walkEvalReport(){
+  const t=[..._wev.tripT].sort((x,y)=>x-y), q=p=>t.length?t[Math.min(t.length-1,Math.floor(p*t.length))]:null;
+  const viols=agents.reduce((s,a)=>s+(a.viols||0),0);
+  console.log('[WalkEvalJSON] '+JSON.stringify({
+    mode:MOVE_MODE, bc:!!bcSession, natural:WALK_NATURAL, ticks:_wev.ticks, pop:agents.length,
+    started:_wev.started, arrived:_wev.arrived,
+    arriveRate:+(_wev.arrived/Math.max(1,_wev.started)).toFixed(3),
+    tripMean:t.length?+(t.reduce((s,v)=>s+v,0)/t.length).toFixed(1):null, tripP50:q(0.5), tripP90:q(0.9),
+    stallPct:+(_wev.stalled/Math.max(1,_wev.walking)*100).toFixed(2),
+    pivotPct:+(_wev.pivot/Math.max(1,_wev.walking)*100).toFixed(2),     // 足を止めて向き直っている
+    pivotFlipPct:+(_wev.pivotFlip/Math.max(1,_wev.pivot)*100).toFixed(2), // 向き直りのうち、前の tick と逆向き
+    // 道路 (歩行者専用を除く) の上を歩いた距離のうち、どこを歩いたか
+    sidewalkPct:+(_wev.sidewalk/Math.max(1,_wev.onRoad)*100).toFixed(1),
+    crosswalkPct:+(_wev.crosswalk/Math.max(1,_wev.onRoad)*100).toFixed(1),
+    roadwayPct:+(_wev.roadway/Math.max(1,_wev.onRoad)*100).toFixed(1),
+    roadwayXingPct:+(_wev.roadwayXing/Math.max(1,_wev.onRoad)*100).toFixed(1),
+    speed:+(_wev.dist/Math.max(1,_wev.walking)).toFixed(4),            // セル/tick (歩いている人の平均)
+    replans:_wev.replans, unstick:_wev.unstick, viols:viols-(_wev.viols0||0),
+    // bc の壁への踏み出しを、同じ場面のお手本の答えで分けたもの (bc のときだけ)
+    violBc:_wev.violBc, violWhy:_wev.violWhy, violAfterStop:_wev.violAfterStop, violFront:_wev.violFront,
+    // 安全層 (BC_SHIELD) が方策の一歩を滑らせた回数 / 滑れずに取り消した回数 (= viols に入る)
+    shield:_wev.shield,
+    // 接触は「100 人・1 回の見回りあたり」。人数や長さの違う run と並べられるように
+    personContacts:+(_wev.personContacts/Math.max(1,_wev.sampWalk)*100).toFixed(2),
+    carContacts:+(_wev.carContacts/Math.max(1,_wev.sampWalk)*100).toFixed(2),
+    // スキル別: 歩いている tick の数・速さ (セル/tick)・人と接触していた割合 (%、見回り 1 回あたり)
+    bySkill:Object.fromEntries(Object.entries(_wev.bySkill).map(([k,b])=>[k, {walking:b.walking,
+      speed:+(b.dist/Math.max(1,b.walking)).toFixed(4), contactPct:+(b.near/Math.max(1,b.samp)*100).toFixed(2)}])),
+  }));
+}
+
 async function stepAll(){
   if(paused || !scene) return;   // ★ scene null ガード
   stepCount++;
@@ -14980,6 +15765,7 @@ async function stepAll(){
   // (WALK.separation) と同じ頻度にする。
   stepDeclump();
   await prefetchAllActions(MAP, agents);
+  if(BC_ON) await bcPrefetch();       // D 層の模倣学習: 記録する人の観測 / MOVE_MODE=bc の推論
   await prefetchHlpScores();          // ハイポリシーのスコア (視覚なし・小さいMLP)
   for(let i=0;i<agents.length;i++){
     const a=agents[i];
@@ -15029,25 +15815,66 @@ async function stepAll(){
     // 娯楽の最中は歩かない (散歩など walk:true のものは歩かせたままにする)。
     // stall を 0 に保つのは立ち話と同じ理由 — 追跡カメラに見捨てられないため。
     if(ptActive(a) && !a.pastime.walk){ a.stall=0; continue; }
-    const px=a.x,py=a.y;
+    const px=a.x,py=a.y,pth=a.th;
     const meta=personaMeta[a.def.id];
     let action;
     // 1意思決定あたりの変位を INFER_EVERY で割って毎tick量にする。これで INFER_EVERY をいくつにしても
     // 「1意思決定=学習時と同じ変位(前進2.5セル/旋回40°)」が保たれ、推論の狭間でのオーバーシュート/嵌りを防ぐ。
     let move=((meta&&meta.fwdPerDecision)||FWD_PER_DECISION_DEF)/INFER_EVERY;
     let rot =((meta&&meta.rotPerDecision)||ROT_PER_DECISION_DEF)/INFER_EVERY;
-    const usePursuit = MOVE_MODE==='pursuit' || !hasUsablePolicy(a);
-    if(usePursuit){   // 毎tick再計算なので大きめステップで機敏に (policyの÷INFER_EVERYは不要)
+    // MOVE_MODE=bc: この tick の操作が出ていればそれで歩く。出ていない人 (モデル無し・
+    // 推論失敗・tick の途中で外に出た人) は pursuit で歩かせる (policy の未配備と同じ扱い)。
+    const bcOut = MOVE_MODE==='bc' ? _bcActs.get(a) : undefined;
+    const usePursuit = MOVE_MODE==='pursuit' || (MOVE_MODE==='bc' ? !bcOut : !hasUsablePolicy(a));
+    // bc は pursuit を毎 tick 真似たものなので、歩幅も pursuit と同じ刻み・同じ個人差にする
+    if(usePursuit || bcOut){   // 毎tick再計算なので大きめステップで機敏に (policyの÷INFER_EVERYは不要)
       const sub=PURSUIT_SUB;
       move=((meta&&meta.fwdPerDecision)||FWD_PER_DECISION_DEF)/sub;
       rot =((meta&&meta.rotPerDecision)||ROT_PER_DECISION_DEF)/sub;
     }
     a.walkMul=1;
     a.walkWait=false;
-    const gait=usePursuit ? walkPaceNow(a) : 1;
+    a.walkPivot=false;
+    let bcRot0=rot;                                        // 安全層 (BC_SHIELD) が滑る刻みの基準 (曲がる量を掛ける前)
+    const gait=(usePursuit || bcOut) ? walkPaceNow(a) : 1;
     if(usePursuit){
       action = WALK_NATURAL ? naturalWalk(a, move*gait, rot) // 人をよけ、車を待ち、曲がりながら歩く
                             : pursueAction(a, move, rot);  // 従来の決定論追従
+    }else if(bcOut){
+      // WALK_EVAL: 壁へ踏み出したときに「お手本ならどうしたか」で分けるため、同じ場面の答えを取っておく (聞くだけ)
+      if(WALK_EVAL) _wevPlan=naturalWalkPlan(a, move*gait, rot);
+      // DAgger: いまの場面でお手本ならどうしたかを聞いて記録する (聞くだけ。歩くのは下の bcOut)。
+      //   rot は速さで伸ばす前の値 = pursuit の記録と同じ基準で丸める
+      if(BC_DAGGER && _bcRec && _bcPending.size){
+        const ob=_bcPending.get(a);
+        if(ob){
+          const r=naturalWalkPlan(a, move*gait, rot);
+          bcRecordStep(a, ob, {th:r.th, speed:r.speed, wait:r.wait, why:r.why, gait, learner:bcOut}, rot);
+        }
+      }
+      action=bcOut.act;                                    // 学習した D 層 (そのまま/左/右)
+      // 速度頭があるときだけ緩める・止まる (無ければ常に全速)。止まっているのが車の手前 (car_ttc<1) なら
+      // naturalWalk の「待つ」と同じく詰まりに数えない。何も無いのに止まったら数える
+      // (数えないと、間違って止まり続ける方策が経路の引き直しにも救出にも拾われない)。
+      if(bcOut.speed!=null){
+        a.walkMul=bcOut.speed;
+        a.walkWait=bcOut.speed<BC_STOP && bcOut.carTtc<1;
+      }
+      // 止まって向きを変えている = お手本の向き直り (pivot) と同じ。詰まりの数え方は回頭と同じなので変わらない
+      a.walkPivot = action!==0 && bcOut.speed!=null && bcOut.speed<BC_STOP;
+      a._bcPrevStop = a._bcPdT===stepCount-1 && !!a._bcWasStop;   // 前の tick に止まっていたか (WALK_EVAL の内訳用)
+      a._bcWasStop = bcOut.speed!=null && bcOut.speed<BC_STOP;
+      a._bcPd = a.walkPivot ? (action===1 ? -1 : 1) : 0;   // 次の tick の向き直りの持続 (bcPrefetch) が読む
+      a._bcPdT = stepCount;
+      a.walkWhy = a.walkPivot ? 'pivot' : action!==0 ? 'turn' : a.walkWait ? 'car' : 'go';   // /walkstat が読む
+      // 向き直りの速さもお手本 (walk.js step) と同じ規則にする: 足が遅いほど速く向き直る。
+      //   お手本は速度 = 向きのずれから決まる align で、回頭は rot×(turnRate〜pivotRate)。
+      //   回頭を rot 固定にすると、止まって向き直る場面 (歩行 tick の 2〜3 割) が 4 倍遅くなる。
+      //   曲がる量の頭があればそちらを使う (壁沿いに滑るときは歩きながら大きく曲がるので、速さからは決まらない)
+      bcRot0=rot;
+      if(bcOut.turn!=null && action!==0) rot*=bcOut.turn;
+      else if(bcOut.speed!=null)
+        rot*=WALK_CFG.turnRate + (WALK_CFG.pivotRate-WALK_CFG.turnRate)*(1-bcOut.speed);
     }else{
       action=selectAction(a);                              // 学習方策
       if(a.stall>=UNSTICK_STALL){                          // 詰まり救出 (policyモードのみ)
@@ -15057,18 +15884,37 @@ async function stepAll(){
     }
     if(action===1)a.th-=rot;else if(action===2)a.th+=rot;
     a.th=(a.th+Math.PI*2)%(Math.PI*2);
-    if(action===0){
+    // ★ bc は**どの行動でも進む** (曲がりながら歩く)。お手本の自然歩行がそう動くため。
+    //   その場で回頭させると真似た住民がほとんど前へ進まない (src/bc.js の「運動学」)。
+    //   止まるのは速度頭が 0 を出したとき (全方位ふさがり・車待ち) だけ。
+    // 記録: tick の頭で撮った観測に、pursuit がいま決めた向きの変化をラベルとして付ける
+    if(BC_RECORD && !BC_DAGGER && usePursuit && _bcPending.size){
+      const ob=_bcPending.get(a);
+      if(ob) bcRecordStep(a, ob, {th:a.th, gait, wait:a.walkWait, why:a.walkWhy,
+                                  speed: action===0 ? (a.walkMul==null?1:a.walkMul) : 0}, rot);
+    }
+    if(action===0 || bcOut){
       // 自然歩行のときは速度倍率が乗る (詰まったら緩め、縁石では 0 になる)
       const mv=move*gait*(a.walkMul==null?1:a.walkMul);
-      const nx=Math.max(0.01,Math.min(GRID-0.01,a.x+Math.cos(a.th)*mv));
-      const ny=Math.max(0.01,Math.min(GRID-0.01,a.y+Math.sin(a.th)*mv));
-      const r=Math.max(0,Math.min(GRID-1,Math.floor(nx)));
-      const c=Math.max(0,Math.min(GRID-1,Math.floor(ny)));
+      let nx=Math.max(0.01,Math.min(GRID-0.01,a.x+Math.cos(a.th)*mv));
+      let ny=Math.max(0.01,Math.min(GRID-0.01,a.y+Math.sin(a.th)*mv));
+      let r=Math.max(0,Math.min(GRID-1,Math.floor(nx)));
+      let c=Math.max(0,Math.min(GRID-1,Math.floor(ny)));
       // 通行判定: 既定は実マップ配列(=前方セルが道路/建物か)。確実で、
       // 学習時(マップ配列で通行判定)とも一致するため「seg誤判定で止まる」を防ぐ。
       // SEG_GATE=1 かつ seg_head ありのときだけ seg 判定を使う。
       const useSeg = SEG_GATE && segSession && meta && meta.dino;
-      const mapPassable=passableToward(a.x, a.y, a.th, mv);
+      let mapPassable=passableToward(a.x, a.y, a.th, mv);
+      if(!mapPassable && BC_SHIELD && bcOut && !useSeg && mv>0){
+        const h=bcShieldSlide(a, action, mv, bcRot0);
+        if(h!==null){
+          a.th=(h+Math.PI*2)%(Math.PI*2); mapPassable=true;
+          nx=Math.max(0.01,Math.min(GRID-0.01,a.x+Math.cos(a.th)*mv));
+          ny=Math.max(0.01,Math.min(GRID-0.01,a.y+Math.sin(a.th)*mv));
+          r=Math.max(0,Math.min(GRID-1,Math.floor(nx)));
+          c=Math.max(0,Math.min(GRID-1,Math.floor(ny)));
+        }
+      }
       const passable = FREE_MOVE ? true
                      : (useSeg ? (segPassCache[a.aid] ?? mapPassable) : mapPassable);
       if(passable){
@@ -15082,7 +15928,7 @@ async function stepAll(){
           else if(MAP[r][c]===ROAD) CITY.roadUse[r*GRID+c]++;   // 道の通行量 (廃道判定に使う)
         }
         addTrail(scene,a);
-      }else a.viols++;
+      }else{ a.viols++; if(WALK_EVAL && bcOut) walkEvalViol(a, pth, rot); if(_trace) TRACE.viol(_trace, stepCount, agents.indexOf(a), a); }
     }
     // 訪問メモリ (aux の visited セクタ率が参照。学習側と同じく毎tick現在セルを記録)
     if(a.visMem) a.visMem.set(Math.floor(a.x)+','+Math.floor(a.y), stepCount);
@@ -15099,8 +15945,11 @@ async function stepAll(){
     // 1周ぶん回っても抜けられないときだけ本当の詰まりとして数える。
     if(a.walkWait){ a.stall=0; a.spin=0; }        // 縁石で車を待っている = 詰まりではない
     else if(moved){ a.stall=0; a.spin=0; }
-    else if(action!==0){
-      a.spin=(a.spin||0)+1;
+    // 自然歩行の向き直り (walkPivot) は回頭と同じ扱い。足を止めて向きを変えているだけなので、
+    // 1周ぶん回っても抜けられないときだけ詰まりに数える。向き直りは 1tick に rot の数倍
+    // 回るので、回数ではなく**実際に回った角度** (rot 単位) で数える。
+    else if(action!==0 || a.walkPivot){
+      a.spin=(a.spin||0)+Math.abs(Math.atan2(Math.sin(a.th-pth), Math.cos(a.th-pth)))/rot;
       if(a.spin*rot > Math.PI*2) a.stall=Math.min(a.stall+1,10);
     }
     else { a.stall=Math.min(a.stall+1,10); a.spin=0; }
@@ -15147,6 +15996,7 @@ async function stepAll(){
       }
     }
   }
+  if(TRACE_FILE) traceTick();          // 説明資料の図と GIF の素材 (TRACE_FILE=… のときだけ)
 }
 
 // 街を Day 1 に戻す。**呼び口は3つあるが実装はここ1つ**
@@ -15910,9 +16760,17 @@ function handleChatCommand(text, author){
     pushTalkLine(a.name, JA_HUD ? 'これまでのこと' : 'my story so far');
     for(const l of ls) pushTalkLine('', l);
     if(!ls.length) pushTalkLine('', JA_HUD ? 'まだ何もありません' : 'nothing yet');
+    // ★ 直近の 6 行だけだと 300 日生きた人も 41 日目の人も同じに見える。
+    //   輪バッファから落ちた分も「何度起きたか」で数えてあるので、多いものを 3 つ添える。
+    const often=CH.summary(a, JA_HUD, 3, 3);
+    if(often.length){
+      pushTalkLine('', JA_HUD ? '── よくあること' : '── most often');
+      for(const l of often) pushTalkLine('', l);
+    }
+    const all=[...ls, ...often];
     return {ok:true, msg:`story ${a.name}`,
-      reply: ls.length ? `${a.name}: ${ls.join(' / ')}`.slice(0,340)
-                       : (JA_HUD?`${a.name} はまだ来歴がありません`:`${a.name} has no story yet`)};
+      reply: all.length ? `${a.name}: ${all.join(' / ')}`.slice(0,340)
+                        : (JA_HUD?`${a.name} はまだ来歴がありません`:`${a.name} has no story yet`)};
   }
 
   // 研究: 視聴者のアイデアを掲示板に貼る / いまの研究の様子を聞く
@@ -16048,6 +16906,7 @@ function viewerCheer(query, who){
   if(!a) return {ok:false, msg:'no match'};
   _lastCheerAt=now;
   a.cheers=(a.cheers||0)+1;
+  if(DREAM_ON) DR.note(a, {kind:'cheer', day:gameDay(), had:a.cheers-1, label:`📣 ${_ascii(who||'viewer').slice(0,16)}`});
   a.bored=Math.max(0, (a.bored||0)-CHEER_RELIEF);
   lifeNews.push({day:gameDay(), shape:'cheer',
     en:`${a.name} was cheered by ${who} (${a.cheers} total)`,
@@ -16329,7 +17188,7 @@ const TOWN_TOOLS = [
       category:{type:'STRING', description:'業種で絞る', enum:['eat','shop','fun','care','home','work','all']},
       limit:{type:'INTEGER', description:'件数 (既定5, 最大20)'} }, required:['sort'] } },
   { name:'resident',
-    description:'住民ひとりの詳しい状況 (仕事・所持金・交友・行きつけの店)。名前で引く。',
+    description:'住民ひとりの詳しい状況 (仕事・所持金・交友・行きつけの店) と来歴 (最近の出来事・何度も起きたこと・経験で変わった性格とその根拠)。「どんな人?」もこれで答える。名前で引く。',
     parameters:{ type:'OBJECT', properties:{ name:{type:'STRING'} }, required:['name'] } },
   { name:'place',
     description:'建物1軒の詳しい状況。"12,18" のような座標か、業種名 (ramen など) で引く。',
@@ -16380,7 +17239,13 @@ function toolResident(args){
     student:!!a.school, cash:Math.round(a.cash||0),
     jobless:ECO.isJobless(a), desperation:+(a.desper||0).toFixed(2),
     crimes:a.crimes||0, inJail:ECO.inJail(a), cheers:a.cheers||0,
-    favouritePlaces:fav, closeTo:rel};
+    favouritePlaces:fav, closeTo:rel,
+    // ★ 来歴を渡す。以前は職業と行きつけしか返さず、「◯◯はどんな人?」に答える材料が
+    //   無かった。直近の出来事・何度も起きたこと・夜の振り返りでの変化 (根拠つき) の 3 段。
+    //   人物評はこの 3 つから書かせる (書かれていない性格を推測させない)。
+    recent:CH.lines(a, JA_HUD, 8),
+    often:CH.summary(a, JA_HUD, 6),
+    changes:DREAM_ON ? DR.explain(a, JA_HUD, 3) : undefined};
 }
 
 function toolPlace(args){
@@ -18477,6 +19342,38 @@ tick(); setInterval(tick, ${ms});
     return;
   }
 
+  // 夜の振り返り: 性格のずれと、その根拠になった経験
+  //   /dream            … 街全体 (よく動いた人の上位)
+  //   /dream?who=<名前>  … 1人ぶん (ずれ・持ち越し中の経験の数・最近の気づきと根拠・来歴の回数)
+  if(urlPath==='/dream'){
+    const q=new URL(req.url,'http://x').searchParams;
+    res.setHeader('Content-Type','application/json');
+    if(!DREAM_ON){
+      res.writeHead(200); res.end(JSON.stringify({ok:false, enabled:false, hint:'DREAM=1 で有効'}));
+      return;
+    }
+    const who=q.get('who');
+    if(who){
+      const hit=findAgentByQuery(who);
+      const a=hit && hit.idx>=0 ? agents[hit.idx] : null;
+      if(!a){ res.writeHead(404); res.end(JSON.stringify({ok:false,error:`no match: ${who}`})); return; }
+      const tr=traitsOf(a), traits={};
+      DR.AXES.forEach((k,i)=>{ traits[k]=+tr[i].toFixed(3); });
+      res.writeHead(200);
+      res.end(JSON.stringify({ok:true, name:a.name, aid:a.aid, traits, ...DR.describe(a),
+        tally:CH.summary(a, JA_HUD, 8)}));
+      return;
+    }
+    const top=agents.map(a=>{
+      const d=DR.describe(a), mag=Object.values(d.drift).reduce((s,v)=>s+Math.abs(v),0);
+      return {name:a.name, aid:a.aid, drift:d.drift, pending:d.pending, mag:+mag.toFixed(3)};
+    }).sort((x,y)=>y.mag-x.mag);
+    res.writeHead(200);
+    res.end(JSON.stringify({ok:true, day:gameDay()+1, residents:agents.length,
+      evolved:top.filter(x=>x.mag>0).length, cfg:DR.C, top:top.slice(0, +q.get('n')||10)}));
+    return;
+  }
+
   if(urlPath==='/social'){
     const q=new URL(req.url,'http://x').searchParams;
     res.setHeader('Content-Type','application/json');
@@ -19216,7 +20113,7 @@ tick(); setInterval(tick, ${ms});
       //   ★ 従来には「その場で回頭」があるので、blocked だけを比べると
       //     従来を実際より良く見せてしまう。止まっている人の割合で比べること。
       stuckPct:(()=>{let n=0;for(const a of out)
-        if(a.walkWhy==='blocked'||a.walkWhy==='turn'||a.walkWhy==='car') n++;
+        if(a.walkWhy==='blocked'||a.walkWhy==='turn'||a.walkWhy==='car'||a.walkWhy==='pivot') n++;
         return +(n/Math.max(1,out.length)*100).toFixed(1);})(),
       threshold:R}));
     return;
@@ -19515,6 +20412,7 @@ function stepUnstickWatch(){
       a.x=nr+0.5; a.y=nc+0.5;
       a.path=null; a.pathIdx=0; a.stall=0;
       enterWander(a);
+      if(WALK_EVAL) _wev.unstick++;
       if(CHAT_LOG) console.log(`[Unstick] ${a.name} を (${r},${c}) → (${nr},${nc}) へ寄せました`);
       break;
     }
@@ -19648,6 +20546,11 @@ let _branchStartDay = 0;          // 分岐が始まった日 (それ以前の�
 const SIM_FAST      = process.env.SIM_FAST === '1';
 const SIM_FAST_DAYS = Math.max(1, envNum('SIM_FAST_DAYS', 30));
 const SIM_FAST_EVERY= Math.max(1, envNum('SIM_FAST_REPORT_DAYS', 5));  // 何日ごとに報告するか
+// 早送りでも車を走らせる (既定 OFF)。車は renderLoop の中で動くので、描画しない早送りでは
+// **1 台も走らない** (cars が空のまま)。歩き方の記録 (BC_RECORD) と比較 (tools/bc-eval.js) で
+// 「車道の手前で待つ」を出すために使う。stepTraffic は Math.random で湧かせるので、
+// ON にすると同じ種でも結果は揃わない (決定性の確認には使わないこと)。
+const FAST_CARS     = process.env.FAST_CARS === '1';
 
 // 世界の状態をひとつの数にする。**決定性の確認に使う**。
 //   同じ種・同じ地点から回して、同じ tick 数でここが一致すれば再現できている。
@@ -19820,6 +20723,10 @@ async function fastRun(){
   for(let i=0;i<total;i++){
     await stepAll();
     _simTicks++;
+    if(FAST_CARS) stepTraffic(TICK/1000);   // 通常運転と同じく 1tick = TICK ミリ秒ぶん走らせる
+    if(WALK_EVAL) walkEvalTick();
+    // BC の記録が上限に達したら、それ以上回しても何も増えないので切り上げる
+    if(_bcRec && _bcRec.done){ console.log(`[BC] 記録が上限に達したので ${i+1}tick で早送りを打ち切ります`); break; }
     if(++acc>=perSec){
       acc=0;
       stepOneSecond();
@@ -19848,6 +20755,9 @@ async function fastRun(){
   fastReport(gameDay(), t0);
   console.log('[JobsJSON] '+JSON.stringify(jobsReport()));
   console.log('[CrowdJSON] '+JSON.stringify(CROWD_STATE.stats));
+  if(WALK_EVAL) walkEvalReport();     // tools/bc-eval.js が拾う 1 行
+  bpolReport();                       // B_MODE=net のときだけ (tools/b-eval.js が拾う)
+  traceClose();                       // TRACE_FILE=… のときだけ
   // 掃引 (tools/agglo-sweep.js) が拾う 1 行。**人が読む行とは別に出す** —
   // ログの書式を変えたときに集計側が黙って壊れるのを避けるため。
   const S=spatialStats();
@@ -20272,6 +21182,9 @@ function startLoops(){
   console.log('[Init] loading ONNX sessions...');
   await loadOnnxSessions();
   logMoveCadence();
+  await loadBcPolicy();          // MOVE_MODE=bc のときだけ (無ければ pursuit)
+  bcInitRecorder();              // BC_RECORD=1 のときだけ
+  bpolInit();                    // B_RECORD=1 / B_MODE=net のときだけ
   await loadHlpSession();        // 学習したハイポリシー (HLP_NET=1 のときだけ)
   hlpAttach();                   // HLP/LLP に世界と乱数を渡す
 

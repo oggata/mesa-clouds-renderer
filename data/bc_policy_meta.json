@@ -1,0 +1,93 @@
+{
+ "model_type": "bc_walk_policy",
+ "schema": 1,
+ "actions": [
+  "forward",
+  "turn_left",
+  "turn_right"
+ ],
+ "motion": "turn_while_walking",
+ "render": {
+  "w": 64,
+  "h": 64,
+  "fov_deg": 60,
+  "floor_cast": true,
+  "agents": true,
+  "ray_max": 8,
+  "sky_rgb": [
+   6,
+   12,
+   20
+  ],
+  "floor_rgb": [
+   26,
+   40,
+   32
+  ]
+ },
+ "aux_spec": {
+  "aux_dim": 16,
+  "visit_radius": 5,
+  "visit_window_ticks": 2000,
+  "social_range": 8,
+  "social_fov_deg": 120,
+  "social_los_samples": 16,
+  "obst_ray_max": 3,
+  "obst_step": 0.25,
+  "obst_off_deg": 20,
+  "obst_blocks_buildings": false,
+  "skills": [
+   "walk",
+   "carry",
+   "stroll"
+  ]
+ },
+ "aux_layout": {
+  "compass": 3,
+  "visited": 4,
+  "social": 2,
+  "obstacle": 3,
+  "walk": 4,
+  "skill": 3
+ },
+ "rot_per_tick": 0.04363323129985824,
+ "expert": "naturalWalk",
+ "world": "ALIGNED",
+ "stop_threshold": 0.55,
+ "stop_speed": 0.05,
+ "turn_max": 4.0,
+ "trained_on": {
+  "n": 43307,
+  "dagger": 26000,
+  "runs": [
+   "d1s1234",
+   "d1s4242",
+   "d1s7",
+   "d1s99",
+   "d2s1234",
+   "d2s4242",
+   "d2s7",
+   "d2s99",
+   "dk1234e2",
+   "dk4242e2",
+   "dk7e3",
+   "dk99e3",
+   "k1234e2",
+   "k4242e2",
+   "k7e3",
+   "k99e3",
+   "s1234",
+   "s4242",
+   "s7",
+   "s99"
+  ],
+  "val_acc": 0.7960690227922856,
+  "speed_mae": 0.13654321432113647,
+  "turn_mae": 0.50035160779953,
+  "stop_recall": 0.8712990936555891,
+  "stop_precision": 0.8033426183844011
+ },
+ "trained_at": "2026-10-31T01:42:40",
+ "stop_threshold_val": 0.45,
+ "stop_threshold_note": "検証の F1 では 0.45。街で歩かせると止まりすぎて速さが 6% 落ちたので 0.55 にした (1日・100人・seed4242: 到着率 92.2%、壁への踏み出し 2,501、速さ 0.094)"
+}
