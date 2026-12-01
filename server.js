@@ -918,28 +918,44 @@ function floorSample(r, c, fr, fc){
 // prefetch の間は誰も動かないので、そのあいだだけ住民をセルに配って近くだけ見る。
 // 返す順番は agents の並びのまま (描画は後の人が上に重なる / 同じ距離なら先の人が選ばれる) なので、
 // 全員を舐めたときと結果は 1 bit も変わらない。prefetch の外 (動いている最中) では全員を返す。
-const OBS_CELL = 8;
+// 1 セル四方の密な格子 (CSR): セルの行ごとに番号が並ぶので、範囲の 1 行ぶんは連続した区間になる。
+// 地図の外に居る人は端のセルに入れる (範囲の判定は呼ぶ側が正確な距離でやるので、余分に拾うだけで取りこぼさない)。
 let _obsGrid = null;
 function obsGridBegin(){
-  const g=new Map();
-  for(let i=0;i<agents.length;i++){
-    const a=agents[i], k=(Math.floor(a.x/OBS_CELL)+32768)*65536+(Math.floor(a.y/OBS_CELL)+32768);
-    let arr=g.get(k); if(!arr) g.set(k, arr=[]);
-    arr.push(i);
+  const W=GRID, n=agents.length, cellOf=new Int32Array(n), start=new Int32Array(W*W+1), idx=new Int32Array(n);
+  const px=new Float64Array(n), py=new Float64Array(n);   // 位置の写し (近傍を舐めるときに住民の中身を読みに行かない)
+  for(let i=0;i<n;i++){
+    const a=agents[i]; px[i]=a.x; py[i]=a.y;
+    let r=Math.floor(a.x), c=Math.floor(a.y);
+    r = r>=0 ? (r<W ? r : W-1) : 0;  c = c>=0 ? (c<W ? c : W-1) : 0;   // NaN も 0 へ
+    const k=r*W+c; cellOf[i]=k; start[k+1]++;
   }
-  _obsGrid={g, list:agents};
+  for(let k=0;k<W*W;k++) start[k+1]+=start[k];
+  const fill=start.slice(0, W*W);
+  for(let i=0;i<n;i++) idx[fill[cellOf[i]]++]=i;          // 同じセルの中は番号順のまま
+  _obsGrid={W, start, idx, px, py, list:agents};
 }
 function obsGridEnd(){ _obsGrid=null; }
-// (x,y) から R 以内 (正方形で拾うので取りこぼしは無い) に居るかもしれない住民を、agents の並び順で
-function obsNear(x, y, R){
-  if(!_obsGrid || _obsGrid.list!==agents) return agents;
-  const g=_obsGrid.g, idx=[];
-  const r0=Math.floor((x-R)/OBS_CELL), r1=Math.floor((x+R)/OBS_CELL);
-  const c0=Math.floor((y-R)/OBS_CELL), c1=Math.floor((y+R)/OBS_CELL);
-  for(let r=r0;r<=r1;r++) for(let c=c0;c<=c1;c++){
-    const arr=g.get((r+32768)*65536+(c+32768));
-    if(arr) for(let j=0;j<arr.length;j++) idx.push(arr[j]);
+// (x,y) から R 以内 (正方形で拾うので取りこぼしは無い) に居るかもしれない住民の番号を、並び替えずに返す。
+//   使い回しの配列なので、次に呼ぶまでに使い切ること。格子が無ければ全員。
+const _obsIdx=[];
+function obsNearIdx(x, y, R){
+  const out=_obsIdx; out.length=0;
+  const G=_obsGrid;
+  if(!G || G.list!==agents || G.W!==GRID){ for(let i=0;i<agents.length;i++) out.push(i); return out; }
+  const W=G.W, cl=v=> v>=0 ? (v<W ? v : W-1) : 0;
+  const r0=cl(Math.floor(x-R)), r1=cl(Math.floor(x+R)), c0=cl(Math.floor(y-R)), c1=cl(Math.floor(y+R));
+  const st=G.start, ix=G.idx;
+  for(let r=r0;r<=r1;r++){
+    const e=st[r*W+c1+1];
+    for(let j=st[r*W+c0]; j<e; j++) out.push(ix[j]);
   }
+  return out;
+}
+// 同じ範囲の住民を agents の並び順で (描画は後の人が上に重なるので順番を変えない)
+function obsNear(x, y, R){
+  if(!_obsGrid || _obsGrid.list!==agents || _obsGrid.W!==GRID) return agents;
+  const idx=obsNearIdx(x, y, R).slice();
   if(idx.length>1) idx.sort((p,q)=>p-q);
   const out=new Array(idx.length);
   for(let j=0;j<idx.length;j++) out[j]=agents[idx[j]];
@@ -1125,6 +1141,57 @@ function losClear(x0,y0,x1,y1,samples){
   return true;
 }
 
+// visited の扇形 (前/左/右/後) の割り当ては向きと半径だけで決まるので、向きが変わるまで使い回す。
+//   住民に持たせると街の保存に混ざるので WeakMap に置く。
+const _visSecCache=new WeakMap(), _visBase={};
+function visBaseAng(R){
+  let b=_visBase[R]; if(b) return b;
+  b=new Float64Array((2*R+1)*(2*R+1)); let i=0;
+  for(let dr=-R;dr<=R;dr++)for(let dc=-R;dc<=R;dc++) b[i++]=Math.atan2(dc,dr);
+  return (_visBase[R]=b);
+}
+function visSectors(agent, R){
+  const c=_visSecCache.get(agent);
+  if(c && c.th===agent.th && c.R===R) return c;
+  const sec=new Int8Array((2*R+1)*(2*R+1)), cnt=[0,0,0,0], base=visBaseAng(R);
+  const P4=Math.PI/4, P34=3*Math.PI/4, TAU=2*Math.PI;
+  for(let i=0;i<base.length;i++){
+    // 元の式 (atan2(sin,cos) で -π..π に畳む) と同じ扇形を、境目から 1e-9 以上離れていれば足し引きで畳んで決める
+    const raw=base[i]-agent.th;
+    let a2=raw-TAU*Math.round(raw/TAU);
+    const m=Math.abs(a2);
+    if(!(Math.abs(m-P4)>1e-9 && Math.abs(m-P34)>1e-9)){ a2=Math.atan2(Math.sin(raw),Math.cos(raw)); }
+    const s = Math.abs(a2)<=P4 ? 0
+            : (a2<-P4&&a2>-P34 ? 1
+            : (a2> P4&&a2< P34 ? 2 : 3));
+    sec[i]=s; cnt[s]++;
+  }
+  const e={th:agent.th, R, sec, cnt};
+  _visSecCache.set(agent, e);
+  return e;
+}
+// visMem (Map "r,c" → 最後に居た tick) の写しを配列でも持つ。buildAux が 121 セルを毎回 Map で引くと
+//   文字列づくりと検索だけで aux の 1/4 を食うため。住民の保存に混ざらないよう WeakMap に置き、
+//   visMem が差し替わった (読み込み) か地図が広がったら Map から作り直す。書き込みは visMark を通す。
+const _visArr=new WeakMap(), VIS_NONE=-1e9;
+function visArrOf(a){
+  const vm=a.visMem; if(!vm) return null;
+  const e=_visArr.get(a);
+  if(e && e.vm===vm && e.W===GRID) return e.arr;
+  const W=GRID, arr=new Int32Array(W*W).fill(VIS_NONE);
+  for(const [k,t] of vm){
+    const p=k.indexOf(','), r=+k.slice(0,p), c=+k.slice(p+1);
+    if(r>=0&&c>=0&&r<W&&c<W) arr[r*W+c]=t;
+  }
+  _visArr.set(a, {vm, W, arr});
+  return arr;
+}
+function visMark(a, r, c, t){
+  a.visMem.set(r+','+c, t);
+  const e=_visArr.get(a);
+  if(e && e.vm===a.visMem && e.W===GRID && r>=0&&c>=0&&r<GRID&&c<GRID) e.arr[r*GRID+c]=t;
+}
+const _socD=[], _socI=[];
 function buildAux(agent, meta){
   const aux=new Float32Array(meta.auxDim);
   // compass(3)
@@ -1133,34 +1200,49 @@ function buildAux(agent, meta){
   aux[0]=Math.sin(b); aux[1]=Math.cos(b); aux[2]=Math.min(d/GRID,1);
   // visited(4): 学習側は 1 エピソード(4000tick)ぶんの記憶なので、visitWin より古い訪問は忘れる
   const R=meta.visitR, r0=Math.floor(agent.x), c0=Math.floor(agent.y);
-  const cnt=[0,0,0,0], hit=[0,0,0,0];
-  for(let dr=-R;dr<=R;dr++)for(let dc=-R;dc<=R;dc++){
-    let a2=Math.atan2(dc,dr)-agent.th; a2=Math.atan2(Math.sin(a2),Math.cos(a2));
-    const s = Math.abs(a2)<=Math.PI/4 ? 0
-            : (a2<-Math.PI/4&&a2>-3*Math.PI/4 ? 1
-            : (a2> Math.PI/4&&a2< 3*Math.PI/4 ? 2 : 3));
-    cnt[s]++;
+  const vs=visSectors(agent, R), sec=vs.sec, va=visArrOf(agent), hit=[0,0,0,0];
+  let i=0;
+  for(let dr=-R;dr<=R;dr++)for(let dc=-R;dc<=R;dc++,i++){
+    const s=sec[i];
     const rr=r0+dr, cc=c0+dc;
     if(rr<0||cc<0||rr>=GRID||cc>=GRID){ hit[s]++; continue; }
-    const t=agent.visMem&&agent.visMem.get(rr+','+cc);
-    if(t!=null && (stepCount-t)<=meta.visitWin) hit[s]++;
+    if(va && (stepCount-va[rr*GRID+cc])<=meta.visitWin) hit[s]++;
   }
-  for(let s=0;s<4;s++) aux[3+s]=hit[s]/Math.max(1,cnt[s]);
+  for(let s=0;s<4;s++) aux[3+s]=hit[s]/Math.max(1,vs.cnt[s]);
   // social(2): 「視界に入っている」最寄りの他エージェント。
   //   見える = (a) socialRange内 (b) 視界角内 (c) 建物に遮られていない。学習側 social_visible() と同一条件。
   //   誰も見えていなければ 0 のまま (= 人が視界に入って初めて反応する)。
   const sHalf=(meta.socialFovDeg*Math.PI/180)*0.5;
+  //   全員を並び順に見て「より近い見える人」に更新していくのと同じ答え (同じ距離なら並びの先の人) を、
+  //   近い順に並べて最初に見えた人で止めることで出す (遮蔽のレイを撃つ回数が減る)。
   let best=Infinity,ox=0,oy=0;
-  for(const o of obsNear(agent.x, agent.y, meta.socialRange)){
-    if(o===agent||!o.active) continue;
-    const dx=o.x-agent.x, dy=o.y-agent.y, dd=dx*dx+dy*dy;
-    if(dd>=best) continue;                                  // より近い候補だけ調べる
+  const raw=obsNearIdx(agent.x, agent.y, meta.socialRange), D=_socD, I=_socI;
+  // 視界角は向きとの内積 (cos) でまず振り分け、境目の近く (1e-9) だけ元の atan2 の式で決める (答えは同じ)
+  const hx=Math.cos(agent.th), hy=Math.sin(agent.th), cH=Math.cos(sHalf);
+  const G=(_obsGrid && _obsGrid.list===agents) ? _obsGrid : null, PX=G&&G.px, PY=G&&G.py;
+  let n=0;
+  for(let j=0;j<raw.length;j++){
+    const i=raw[j];
+    const dx=(PX?PX[i]:agents[i].x)-agent.x, dy=(PY?PY[i]:agents[i].y)-agent.y, dd=dx*dx+dy*dy;
     const d=Math.sqrt(dd);
     if(d>meta.socialRange) continue;                        // (a) 距離
-    let b=Math.atan2(dy,dx)-agent.th; b=Math.atan2(Math.sin(b),Math.cos(b));
-    if(Math.abs(b)>sHalf) continue;                         // (b) 視界角
-    if(!losClear(agent.x,agent.y,o.x,o.y,meta.socialLosSamples)) continue;   // (c) 遮蔽
-    best=dd; ox=o.x; oy=o.y;
+    const o=agents[i];
+    if(o===agent||!o.active) continue;
+    const cb = d>1e-6 ? (dx*hx+dy*hy)/d : NaN;
+    if(cb<cH-1e-9) continue;                                // (b) 視界角: はっきり外
+    if(!(cb>cH+1e-9)){                                      //            境目 (と重なっている人) は元の式で
+      let b=Math.atan2(dy,dx)-agent.th; b=Math.atan2(Math.sin(b),Math.cos(b));
+      if(Math.abs(b)>sHalf) continue;
+    }
+    D[n]=dd; I[n]=i; n++;
+  }
+  for(;;){                                                  // (c) 遮蔽は近い順に、最初に通った人で止める
+    let k=-1;
+    for(let j=0;j<n;j++) if(D[j]<Infinity && (k<0 || D[j]<D[k] || (D[j]===D[k] && I[j]<I[k]))) k=j;
+    if(k<0) break;
+    const o=agents[I[k]];
+    if(losClear(agent.x,agent.y,o.x,o.y,meta.socialLosSamples)){ best=D[k]; ox=o.x; oy=o.y; break; }
+    D[k]=Infinity;
   }
   if(best<Infinity){
     const sd=Math.sqrt(best);
@@ -15819,7 +15901,7 @@ const WM_PRED   = process.env.WM_PRED !== '0';
 const WM_RECORD = process.env.WM_RECORD === '1' && MOVE_MODE==='wm';
 const WM_DIR    = process.env.WM_DIR ? path.resolve(process.env.WM_DIR) : path.join(__dirname, 'data', 'wm');
 let wmEye=null, wmHead=null, wmNet=null, wmZDim=0, wmRec=null;
-const _wmStat={looks:0, preds:0, stale:0, heads:0, tEye:0, tHead:0, tPred:0, tObs:0};
+const _wmStat={looks:0, preds:0, stale:0, heads:0, tEye:0, tHead:0, tPred:0, tObs:0, tAux:0, tImg:0};
 async function loadWm(mp){
   const eyeP=mp.replace(/bc_policy\.onnx$/, 'bc_eye.onnx'), headP=mp.replace(/bc_policy\.onnx$/, 'bc_head.onnx');
   if(!fs.existsSync(eyeP) || !fs.existsSync(headP)){
@@ -15866,8 +15948,10 @@ async function wmPrefetch(){
   for(const a of agents){
     if(a.atDoor || MW.isIndoors(a)){ a._wmZ=null; continue; }   // 屋内に入ったら記憶は捨てる
     const cont = !!a._wmZ && a._wmT===stepCount-1;
+    const ta=process.hrtime.bigint();
     const e={a, aux:bcAuxOf(a), img:null};
-    if(!cont || (wmNum(a)+stepCount)%WM_LOOK===0){ e.img=bcImgOf(a); look.push(e); }
+    const tb=process.hrtime.bigint(); _wmStat.tAux+=Number(tb-ta)/1e6;
+    if(!cont || (wmNum(a)+stepCount)%WM_LOOK===0){ e.img=bcImgOf(a); look.push(e); _wmStat.tImg+=Number(process.hrtime.bigint()-tb)/1e6; }
     else pred.push(e);
     all.push(e);
   }
@@ -15918,7 +16002,7 @@ function wmReport(){
   if(MOVE_MODE!=='wm' || !wmEye) return;
   const s=_wmStat, r=v=>Math.round(v*10)/10;
   console.log('[WmJSON] '+JSON.stringify({look:WM_LOOK, pred:!!wmNet, looks:s.looks, preds:s.preds, stale:s.stale, heads:s.heads,
-    lookPct:r(100*s.looks/Math.max(1,s.heads)), msObs:r(s.tObs), msEye:r(s.tEye), msPred:r(s.tPred), msHead:r(s.tHead),
+    lookPct:r(100*s.looks/Math.max(1,s.heads)), msObs:r(s.tObs), msAux:r(s.tAux), msImg:r(s.tImg), msEye:r(s.tEye), msPred:r(s.tPred), msHead:r(s.tHead),
     recRows:wmRec?wmRec.rows:0}));
 }
 
@@ -16216,7 +16300,7 @@ async function stepAll(){
       }else{ a.viols++; if(WALK_EVAL && bcOut) walkEvalViol(a, pth, rot); if(_trace) TRACE.viol(_trace, stepCount, agents.indexOf(a), a); }
     }
     // 訪問メモリ (aux の visited セクタ率が参照。学習側と同じく毎tick現在セルを記録)
-    if(a.visMem) a.visMem.set(Math.floor(a.x)+','+Math.floor(a.y), stepCount);
+    if(a.visMem) visMark(a, Math.floor(a.x), Math.floor(a.y), stepCount);
     a.steps++;
     // stall 判定の閾値も毎tick移動量に比例させる (INFER_EVERY 非依存に)。固定0.05だと
     // 高INFER_EVERY(=毎tick量が小)のとき移動中でも stall 誤検出してしまう。
