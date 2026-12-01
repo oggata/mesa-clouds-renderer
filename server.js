@@ -9661,13 +9661,32 @@ const facesRoadOrBuilding=(r,c,fp)=>{
 // fp×fp を建てても街が分断されないか。唯一の通路を塞ぐと、片側の住民が永久に
 // 経路を引けなくなって足踏みし続ける。BFS 2回 = 900セル、1日数回なので安い。
 // 「最大連結成分がちょうど fp*fp セル減った」= 誰も孤立していない。
+//
+// ★ 隣の建物の**最後の玄関**も塞がないこと。分断の検査だけだと、建物に囲まれた家の
+//   たった1つの玄関の上に倉庫が建ち、中にいた12人が二度と出られなくなった (種 4242)。
+//   玄関は建物の全セルのまわりで探す (2x2 は別の辺から出られる)。
 function canBuildFootprint(r,c,fp){
   if(!WORLD.solidBuildings) return true;
+  // 区画に接している既存の建物 (セル単位。2x2 は doorCell が建物全体で見る)
+  const touch=[];
+  const inLot=(rr,cc)=>rr>=r && rr<r+fp && cc>=c && cc<c+fp;
+  for(let dr=0;dr<fp;dr++)for(let dc=0;dc<fp;dc++) for(const [ar,ac] of MW.D4){
+    const nr=r+dr+ar, nc=c+dc+ac;
+    if(nr<0||nr>=GRID||nc<0||nc>=GRID||inLot(nr,nc)||MAP[nr][nc]!==BUILDING) continue;
+    touch.push([nr,nc]);
+  }
+  const compBefore=touch.length ? MW.largestComponent(MW.passableMask(MAP, WORLD)) : null;
+  const hadDoor=touch.map(([br,bc])=>!!MW.doorCell(MAP, WORLD, br, bc, structAt, compBefore));
   const before=passableCount(MAP);
   for(let dr=0;dr<fp;dr++)for(let dc=0;dc<fp;dc++) MAP[r+dr][c+dc]=BUILDING;
   const after=passableCount(MAP);
+  let ok = after===before-fp*fp;
+  if(ok && touch.length){
+    const compAfter=MW.largestComponent(MW.passableMask(MAP, WORLD));
+    ok = touch.every(([br,bc],i)=>!hadDoor[i] || !!MW.doorCell(MAP, WORLD, br, bc, structAt, compAfter));
+  }
   for(let dr=0;dr<fp;dr++)for(let dc=0;dc<fp;dc++) MAP[r+dr][c+dc]=OTHER;
-  return after===before-fp*fp;
+  return ok;
 }
 
 // 立地選定。scoreFn(r,c) が大きいほど良い立地。
@@ -12192,7 +12211,7 @@ function pickNextDrop(a){
 // 建物 (br,bc) の玄関まで歩かせる。玄関 = 通行可の隣接セルなので、建物には入らない。
 //   hold=true にして到着時に mode='hold' で止める (そのまま徘徊に戻ると業務が途切れる)。
 function delivWalkTo(a, br, bc){
-  const door=MW.doorCell(MAP, WORLD, br, bc);
+  const door=MW.doorCell(MAP, WORLD, br, bc, structAt);
   if(!door) return false;
   // すでに玄関に立っているなら歩く必要がない。到着状態にして次の位相へ進ませる。
   if(Math.floor(a.x)===door[0] && Math.floor(a.y)===door[1]){
@@ -14430,7 +14449,7 @@ function settleAgent(a){
   if(!a.home){
     // 住むところが無い (住居ゼロなど異常時)。建物セルの中に置くと二度と動けないので、
     // 通れるセルへ逃がす。
-    const b=BUILDINGS.length?MW.doorCell(MAP, WORLD, BUILDINGS[0][0], BUILDINGS[0][1]):null;
+    const b=BUILDINGS.length?MW.doorCell(MAP, WORLD, BUILDINGS[0][0], BUILDINGS[0][1], structAt):null;
     if(b){ a.x=b[0]+0.5; a.y=b[1]+0.5; enterWander(a); }
     return;
   }
@@ -14833,7 +14852,7 @@ async function stepAll(){
     //     hold 側の continue に食われて「建物から出る判定」に永久に到達しない。
     //     欲求だけ溜まり続けて街から人が消える。
     if(MW.isIndoors(a)){
-      if(shouldLeaveBuilding(a) && MW.exitBuilding(a, MAP, WORLD)) enterWander(a);
+      if(shouldLeaveBuilding(a) && MW.exitBuilding(a, MAP, WORLD, structAt)) enterWander(a);
       continue;
     }
     if(a.mode==='hold'){
@@ -19476,6 +19495,26 @@ function bestStory(sinceDay){
   return best;
 }
 
+// 屋内にいて、玄関が見つからず外へ出られない住民。0 のはず。
+//   ★ 0 でないと、その住民は欲求だけ溜めて街から消える。
+//     玄関の上に後から建物が建つのが原因だった (canBuildFootprint で防いでいる)。
+//     exitBuilding は玄関が無くても近くへ出すので、ここは「塞がれた建物に人がいる」の数。
+function trappedAgents(){
+  const out=[];
+  for(const a of agents){
+    if(!a.indoors) continue;
+    if(!MW.doorCell(MAP, WORLD, a.indoors[0], a.indoors[1], structAt)) out.push(a);
+  }
+  return out;
+}
+
+// 玄関の無い建物 (取り壊し中・跡地を除く)。0 のはず。
+function sealedStructs(){
+  const comp=MW.largestComponent(MW.passableMask(MAP, WORLD));
+  return CITY.structs.filter(st=>(st.state==='open'||st.state==='construction')
+    && !MW.doorCell(MAP, WORLD, st.r, st.c, structAt, comp));
+}
+
 async function fastRun(){
   const perSec  = Math.max(1, Math.round(1000/TICK));            // 1秒 = 何tick
   const perDay  = Math.round(DAY_MINUTES*60*1000/TICK);          // 1日 = 何tick
@@ -19509,6 +19548,10 @@ async function fastRun(){
         + `shops=${CITY.structs.filter(x=>x.state==='open').length} `
         + `con=${CITY.structs.filter(x=>x.state==='construction').length} `
         + `inc=${WIT_STATE.log.length} rng=${RNG.draws()}`);
+      const tr=trappedAgents();
+      console.log(`[Trapped] ${d} ${tr.length}/${agents.length} sealed=${sealedStructs().length}`
+        + (tr.length ? ' '+tr.slice(0,8).map(a=>{ const st=structAt(a.indoors[0],a.indoors[1]);
+            return `${a.def.name}@${a.indoors.join(',')}${st?`(fp${st.fp||'?'})`:''}`; }).join(' ') : ''));
       if((d-CITY.dayBase)%SIM_FAST_EVERY===0) fastReport(d, t0);
     }
   }

@@ -224,14 +224,36 @@ function reachableBuildings(map, world) {
   return out;
 }
 
-/** 建物 (br,bc) の玄関 = 隣接する通行可能セル。屋内から出るときの立ち位置。 */
-function doorCell(map, world, br, bc) {
+/**
+ * 建物 (br,bc) の玄関 = 隣接する通行可能セル。屋内から出るときの立ち位置。
+ *
+ * structAt (省略可) は (r,c) -> {r,c,fp} | null。渡すと **建物の全セル**のまわりを探す。
+ *   ★ 2x2 の建物は基準セル (左上) の 4 近傍のうち 2 つが自分の中なので、
+ *     残り 2 つが木や隣の建物だと、別の辺に出口があっても見つけられない。
+ *   まず (br,bc) 自身の隣を見る。1x1 の建物と、従来どおり出られる場合は結果が変わらない。
+ * comp (省略可) は largestComponent の結果。何度も呼ぶときに使い回す。
+ */
+function doorCell(map, world, br, bc, structAt, comp) {
   const n = map.length, P = passableSet(world);
-  const comp = largestComponent(passableMask(map, world));
+  comp = comp || largestComponent(passableMask(map, world));
+  const ok = (r, c) => r >= 0 && r < n && c >= 0 && c < n && P.has(map[r][c]) && comp[r][c];
   for (const [dr, dc] of D4) {
-    const nr = br + dr, nc = bc + dc;
-    if (nr < 0 || nr >= n || nc < 0 || nc >= n) continue;
-    if (P.has(map[nr][nc]) && comp[nr][nc]) return [nr, nc];
+    if (ok(br + dr, bc + dc)) return [br + dr, bc + dc];
+  }
+  const st = structAt ? structAt(br, bc) : null;
+  if (!st || !(st.fp > 1)) return null;
+  // 基準セルから近い順 (同じ建物の中で、入ったところに近い辺を優先する)
+  const cells = [];
+  for (let dr = 0; dr < st.fp; dr++) for (let dc = 0; dc < st.fp; dc++) {
+    const r = st.r + dr, c = st.c + dc;
+    if (r === br && c === bc) continue;
+    cells.push([Math.abs(r - br) + Math.abs(c - bc), r, c]);
+  }
+  cells.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]);
+  const inside = (r, c) => r >= st.r && r < st.r + st.fp && c >= st.c && c < st.c + st.fp;
+  for (const [, r, c] of cells) for (const [dr, dc] of D4) {
+    const nr = r + dr, nc = c + dc;
+    if (!inside(nr, nc) && ok(nr, nc)) return [nr, nc];
   }
   return null;
 }
@@ -249,11 +271,38 @@ function enterBuilding(agent, br, bc) {
   agent.path = null; agent.pathIdx = 0;
 }
 
-/** 建物から出る。玄関が塞がっていれば false (屋内に留まる)。 */
-function exitBuilding(agent, map, world) {
+/**
+ * 玄関が無いときの最後の手段: (br,bc) からいちばん近い「通れて、街とつながっている」セル。
+ *   ★ 玄関の上に後から建物が建つと、中にいる住民は二度と出られず、欲求だけ溜めて
+ *     街から消えていた (種 4242 で初日から 12 人)。建てる側 (canBuildFootprint) で
+ *     塞がないようにしたが、すでに塞がれた保存データのために残しておく。
+ *   近さはマス目の BFS (壁を無視)。同じ距離なら D4 の順で先に見つかったもの。
+ */
+function nearestOpenCell(map, world, br, bc) {
+  const n = map.length, P = passableSet(world);
+  const comp = largestComponent(passableMask(map, world));
+  const seen = new Uint8Array(n * n), q = [[br, bc]];
+  seen[br * n + bc] = 1;
+  for (let i = 0; i < q.length; i++) {
+    const [r, c] = q[i];
+    if (P.has(map[r][c]) && comp[r][c]) return [r, c];
+    for (const [dr, dc] of D4) {
+      const nr = r + dr, nc = c + dc;
+      if (nr < 0 || nr >= n || nc < 0 || nc >= n || seen[nr * n + nc]) continue;
+      seen[nr * n + nc] = 1; q.push([nr, nc]);
+    }
+  }
+  return null;
+}
+
+/**
+ * 建物から出る。structAt は doorCell を参照。
+ * 玄関が無ければ近くの通れるセルへ出す (nearestOpenCell)。街に通れるセルが 1 つも無いときだけ false。
+ */
+function exitBuilding(agent, map, world, structAt) {
   if (!agent.indoors) return true;
   const [br, bc] = agent.indoors;
-  const door = doorCell(map, world, br, bc);
+  const door = doorCell(map, world, br, bc, structAt) || nearestOpenCell(map, world, br, bc);
   if (!door) return false;
   agent.x = door[0] + 0.5; agent.y = door[1] + 0.5;
   agent.th = Math.atan2(bc - door[1], br - door[0]) + Math.PI;  // 建物に背を向ける
@@ -276,6 +325,6 @@ module.exports = {
   LEGACY, ALIGNED, worldFromMeta,
   passableSet, blocksSight, makeMap,
   passableMask, largestComponent, ensureAllBuildingsReachable,
-  reachableBuildings, doorCell,
+  reachableBuildings, doorCell, nearestOpenCell,
   enterBuilding, exitBuilding, isIndoors, hasArrived,
 };
