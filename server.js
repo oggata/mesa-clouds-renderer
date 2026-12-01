@@ -3252,7 +3252,6 @@ function expSceneStart(a, R, h){
     goal:L(S), t0:Date.now(), dueAt:Date.now()+TECH_TEST_SEC*1000,
     hits:null, left:null, tries:null, revealAt:0 };
   expScenes.set(a.aid, sc);
-  console.log(`[ExpScene] start ${a.name} q=${camEvents.length} cur=${camEventCur?(camEventCur.tag?'exp':'other'):'none'}`);   // TMP_EXP
   return sc;
 }
 // 結果 (techResult から)。カメラがもう別のところへ行っていたら、発表の場面を足す。
@@ -3287,8 +3286,8 @@ function expCaption(sc, lit, done){
   }
   if(!done) return [J?'結果は…':'and the result is...', '#9fd8c8'];
   const h=sc.hits;
-  const say = J ? (h===4?'全部合った! 発明!':h===3?'3つ合っている! 惜しい':h===2?'2つ合っている。手応えあり':h===1?'1つだけ合っている':'全部はずれ。これも手がかり')
-                : (h===4?'All four! Invented!':h===3?'3 right - so close!':h===2?'2 right - getting warmer':h===1?'only 1 right':'none right - still a clue');
+  const say = J ? (h===4?'全部合った! 発明!':h===3?'3つ! 惜しい':h===2?'2つ合っている':h===1?'1つだけ':'全部はずれ')
+                : (h===4?'All four! Invented!':h===3?'3 - so close!':h===2?'2 right':h===1?'only 1':'none right');
   return [say, h>=3?'#00d2a0':h===0?'#ff8a8a':'#f5c542'];
 }
 
@@ -3307,7 +3306,9 @@ async function refreshExpScene(sc, lit, done){
     const x=pad+i*(bw+gap);
     body+=`<rect x="${x.toFixed(1)}" y="${by}" width="${bw.toFixed(1)}" height="${bh}" rx="${_hs(4)}" fill="#1f2e2c" stroke="#5d7672" stroke-width="1"/>`;
     body+=`<text x="${(x+bw/2).toFixed(1)}" y="${by+_hs(11)}" font-size="${_hs(9)}" text-anchor="middle" fill="#7f9690" font-family="${HUD_FACE_T}">${_esc(_hud(lab))}</text>`;
-    body+=`<text x="${(x+bw/2).toFixed(1)}" y="${by+_hs(26)}" font-size="${fs}" text-anchor="middle" fill="#ffffff" font-weight="bold" font-family="${HUD_FACE_T}">${_esc(hudFit(val, bw-_hs(6), fs))}</text>`;
+    // 長い値 (自宅のガレージ 等) は切らずに字を小さくして収める。下限より小さくなるときだけ … で切る
+    const fv=Math.max(_hs(9), Math.min(fs, Math.floor((bw-_hs(6))/Math.max(1, _tw(_hud(val))*0.56))));
+    body+=`<text x="${(x+bw/2).toFixed(1)}" y="${by+_hs(26)}" font-size="${fv}" text-anchor="middle" fill="#ffffff" font-weight="bold" font-family="${HUD_FACE_T}">${_esc(hudFit(val, bw-_hs(6), fv))}</text>`;
   });
   // 3 行目: ランプ (合っている数)。どの枠が合っているかは出さない
   const ly=_hs(80), lr=_hs(8);
@@ -3339,8 +3340,11 @@ async function refreshExpScene(sc, lit, done){
     +body+`</svg>`);
   if(hudExp){ hudScene.remove(hudExp); hudExp.material.map.dispose(); hudExp.material.dispose(); hudExp.geometry.dispose(); }
   hudExp=hudPlane(W, H, tex);
-  // 画面下の中央。ティッカーの帯の上
-  hudExp.position.set(0, -HEIGHT/2+HUD_TICKER_H+6+H/2+10, 1);
+  // 画面下の中央。ティッカーの帯の上。
+  //   左下の会話ログ (幅 TALK_LOG_W) と重なる分だけ右へずらす (694px 幅の配信では 25px ほど)
+  const talkRight = TALK_LOG_ON ? -WIDTH/2+12+TALK_LOG_W+8 : -Infinity;
+  const ex = Math.min(WIDTH/2-12-W/2, Math.max(0, talkRight+W/2));
+  hudExp.position.set(ex, -HEIGHT/2+HUD_TICKER_H+6+H/2+10, 1);
   hudScene.add(hudExp);
 }
 
@@ -3356,7 +3360,6 @@ function updateExpScene(now){
     if(hudExp){ hudScene.remove(hudExp); hudExp.material.map.dispose(); hudExp.material.dispose(); hudExp.geometry.dispose(); hudExp=null; }
     expSig=''; return;
   }
-  if(!sc._seen){ sc._seen=1; console.log(`[ExpScene] on air ${sc.name}`); }   // TMP_EXP
   if(sc.hits!=null && !sc.revealAt) sc.revealAt=now;                // 発表はカメラに乗ってから
   const lit = sc.revealAt ? Math.min(sc.hits, Math.floor((now-sc.revealAt)/EXP_REVEAL_MS)) : 0;
   const done = !!sc.revealAt && now-sc.revealAt >= sc.hits*EXP_REVEAL_MS + 700;
@@ -3387,6 +3390,9 @@ function updateHud(dt){
   if(hudTech){
     const h=hudTech.geometry.parameters.height;
     hudTech.position.y = -HEIGHT/2+HUD_TICKER_H+6+h/2+10 + (hudMini ? MM_H+8 : 0);
+    // 実験の札が出ている間は隠す。結果と同時に「新しい結果」で出てきて札に重なるため。
+    //   カードの表示時間 (TECH_CARD_SEC) はそのまま進むので、札が消えたあと残りの間だけ出る。
+    hudTech.visible = !hudExp;
   }
   // いま何を映しているか (最短1秒に1回だけ作り直す)
   if(!hudCamBusy && now-hudCamAt>1000){
@@ -18862,8 +18868,6 @@ tick(); setInterval(tick, ${ms});
   // いま描いている画をそのまま PNG で返す。**見た目の確認用。**
   //   配信を見なくても、しぐさや街の様子を1枚で確かめられる。
   //   ?scale=2 で拡大。POSE_FORCE=n と併せると各しぐさを確認できる。
-  if(urlPath==='/expdbg'){   // TMP_EXP
-    res.writeHead(200,{'Content-Type':'application/json'}); res.end(JSON.stringify({hud:!!hudExp, pos:hudExp?[hudExp.position.x,hudExp.position.y,hudExp.position.z]:null, vis:hudExp?hudExp.visible:null, cur:camEventCur?(camEventCur.tag?camEventCur.tag.name:'other'):null, scenes:expScenes.size, busy:expBusy, sig:expSig, W:WIDTH, H:HEIGHT})); return; }   // TMP_EXP
   if(urlPath==='/shot'){
     const sq=new URL(req.url,'http://x').searchParams;
     const sc=Math.max(1,Math.min(3,parseInt(sq.get('scale'))||1));
