@@ -5591,6 +5591,17 @@ function structNeighbors(st){
 const OPEN_STAY_SEC = envNum('OPEN_STAY_SEC', 40);   // 広場での滞在 (秒)
 function enterOpenPlace(a, dst){
   if(!dst || !isOpenCell(dst[0], dst[1])) return false;
+  // 公園・グラウンドでは縁のベンチに腰かける (空いていなければ従来どおりその場に留まる)
+  if(CROWD_ON){
+    const st=structAt(dst[0], dst[1]);
+    if(st && CR.takeSpot(CROWD_STATE, crowdCtx(), a, ['bench'], 4, {st, secs:OPEN_STAY_SEC*(0.6+RNG.R()*0.8)})){
+      a.path=null; a.pathIdx=0; a.mode='hold';
+      // ★ linger も立てる。vecHereA は「hold + linger + navDest」で公園に居ると見なし、
+      //   そこで休息や自然の欲求が満たされる。立てないと公園に居ても何も満たされない。
+      a.linger=a.crowd.leaveAt;
+      return true;
+    }
+  }
   // ★ **敷地の中へ移してはいけない。** ALIGNED では建物セルは通行不可
   //   (起動ログの `passable={1,0}` = 道と空き地だけ) なので、そこへ置くと
   //   住民は二度と動けなくなる。実測: 公園のセルに立たせたら 48 秒以上
@@ -19096,6 +19107,7 @@ tick(); setInterval(tick, ${ms});
             stall:a.stall, trips:a.trips, viols:a.viols, goalDim:m.goalDim||0,
             // 立ち往生の調査用: 行き先 / 玄関待ち / 屋内 / 家 / 欲求
             navDest:a.navDest||null, atDoor:a.atDoor?[a.atDoor.r,a.atDoor.c]:null,
+            crowd:a.crowd ? a.crowd.kind+(a.crowd.act?':'+a.crowd.act:'') : null,   // 行列・野次馬・立ち位置
             indoors:a.indoors||null, home:a.home||null, need:needOf(a), walkWhy:a.walkWhy||null,
             th:+a.th.toFixed(2), walkMul:a.walkMul, cell:MAP[Math.floor(a.x)]?.[Math.floor(a.y)],
             talking:!!(a.talk && a.talk.until>simNow()), pastime:ptActive(a)?(a.pastime.kind||a.pastime.id||true):null,
@@ -20354,6 +20366,14 @@ function poseOf(a){
     if(k==='watch')   return P.look;
     if(k==='queue')   return (techEra()>=2 && (a.aid.charCodeAt(a.aid.length-1)&1)) ? P.phone : 0;
     if(k==='gawk')    return a.crowd.film ? P.phone : P.look;
+    if(k==='spot'){
+      const act=a.crowd.act;
+      if(act==='bench') return P.sit;
+      if(act==='hang')  return (techEra()>=2 && (a.aid.charCodeAt(a.aid.length-1)&1)) ? P.phone : P.talk;
+      if(act==='wait')  return techEra()>=2 ? P.phone : P.look;
+      if(act==='sweep') return P.crouch;
+      return P.look;                                   // window / view
+    }
   }
   // ② 荷物を担いでいる配達員
   if(a.deliv) return P.carry;
@@ -20454,6 +20474,7 @@ function crowdCtx(){
   const now=simNow();
   return {
     agents, now, rng:RNG.R,
+    stamp:cityStamp, structs:()=>CITY?CITY.structs:[],
     passable:(x,y)=>{ const r=Math.floor(x), c=Math.floor(y);
       return r>=0 && r<GRID && c>=0 && c<GRID && PASSABLE.has(MAP[r][c]); },
     keyOf:st=>st.r+'_'+st.c,
@@ -20475,6 +20496,13 @@ function crowdCtx(){
       a.atDoor={ r:st.r, c:st.c, until:simNow()+ARRIVE_POSE_MS };
     },
     release(a, why, st){
+      // 店先を掃いていた店員は店の中へ戻る (来店ではないので onArrive は呼ばない)
+      if(why==='back' && st && st.state==='open'){
+        a.path=null; a.pathIdx=0; a.mode='hold';
+        a.th=Math.atan2(st.c+0.5-a.y, st.r+0.5-a.x);
+        a.atDoor={ r:st.r, c:st.c, until:simNow()+ARRIVE_POSE_MS };
+        return;
+      }
       if(why==='gaveup' && st){
         a._queueBan={ key:st.r+'_'+st.c, until:simNow()+QUEUE_BAN_SEC*1000 };
         CH.push(a, {day:gameDay(), icon:'⌛', ja:`${shopNameJa(st)}の行列をあきらめた`,
@@ -20521,7 +20549,9 @@ function crowdCtx(){
       }
     },
     onFightEnd(){},
-    canFilm:()=>techEra()>=2,                     // スマホ時代から撮る人が出る
+    canFilm:()=>techEra()>=2,
+    // 立ち位置に居続けてよいか。暇つぶしで来た人は用事ができたら、掃除の店員は勤務が終わったら離れる
+    keepSpot:(a, C)=> C.act==='sweep' ? needOf(a)==='work' : (!C.idle || ptIdle(a)),                     // スマホ時代から撮る人が出る
     onReact(w, st, how){
       w.mode='hold'; w.path=null; w.pathIdx=0;
       const day=gameDay();
@@ -20540,7 +20570,51 @@ function crowdCtx(){
 // 周りの出来事を知らせる (crowd.js の emit)。CROWD=0 なら何もしない。
 function crowdEmit(kind, x, y, opts){ if(CROWD_ON) return CR.emit(CROWD_STATE, crowdCtx(), kind, x, y, opts); return null; }
 function crowdTick(dtSec){ if(CROWD_ON) CR.stepTick(CROWD_STATE, crowdCtx(), dtSec); }
-function crowdSecond(){ if(CROWD_ON) CR.stepSecond(CROWD_STATE, crowdCtx()); }
+function crowdSecond(){
+  if(!CROWD_ON) return;
+  CR.stepSecond(CROWD_STATE, crowdCtx());
+  crowdSpots();
+}
+// 場所ごとの居方。暇な人は近くの立ち位置 (ベンチ・店先・駅前…) へ行って、しばらくそこで過ごす。
+//   店員は勤務中にときどき店先へ出て掃く。屋外の人の spotShare までに抑えて、歩いている人を残す。
+const SWEEP_P = envNum('SWEEP_P', 0.004);      // 勤務中の 1 秒あたりに店先を掃きに出る確率
+function crowdSpots(){
+  const cfg=CROWD_STATE.cfg, ctx=crowdCtx(), now=simNow(), h=gameHour();
+  let out=0, inSpot=0;
+  for(const a of agents){
+    if(MW.isIndoors(a)) continue;
+    out++; if(a.crowd && a.crowd.kind==='spot') inSpot++;
+  }
+  const cap=Math.floor(out*cfg.spotShare);
+  for(const a of agents){
+    if(a.crowd || a.meet || a.atDoor || a.rally || a.deliv || a.research || ptActive(a)) continue;
+    if(ECON_ON && ECO.inJail(a)) continue;
+    // 店員: 自分の店の中に居て勤務中なら、ときどき店先を掃く
+    if(MW.isIndoors(a)){
+      const w=a.owns||a.work;
+      if(!w || a.indoors[0]!==w[0] || a.indoors[1]!==w[1]) continue;
+      if(RNG.R() >= SWEEP_P) continue;
+      const st=structAt(w[0], w[1]);
+      const kinds=st && cfg.spots[BLDG_TYPES[st.typeIdx].name];
+      if(!kinds || !kinds.includes('sweep') || needOf(a)!=='work') continue;
+      // 立ち位置が空いていなければ出ない (先に確かめてから外へ出す)
+      CR.buildSpots(CROWD_STATE, ctx);
+      if(!CROWD_STATE.spots.some(sp=>sp.st===st && sp.kind==='sweep' && !CROWD_STATE.taken.has(sp.key))) continue;
+      if(!MW.exitBuilding(a, MAP, WORLD, structAt)) continue;
+      if(CR.takeSpot(CROWD_STATE, ctx, a, ['sweep'], 4, {st, back:st})){ a.mode='hold'; a.path=null; a.pathIdx=0; }
+      else ctx.release(a, 'back', st);
+      continue;
+    }
+    if(inSpot>=cap || a.mode!=='wander' || isCop(a)) continue;
+    if(a.talk && a.talk.until>now) continue;
+    if(RNG.R() >= cfg.spotP) continue;
+    if(!ptIdle(a)) continue;
+    // たむろするのは若い人か夜。待つ・眺める・腰かける・店先は誰でも
+    const young=(a.def && a.def.age!=null) ? a.def.age<30 : false;
+    const kinds=['bench','window','wait','view'].concat((young || h>=19) ? ['hang'] : []);
+    if(CR.takeSpot(CROWD_STATE, ctx, a, kinds, cfg.spotR, {idle:true})){ a.mode='hold'; a.path=null; a.pathIdx=0; inSpot++; }
+  }
+}
 // 外の都合 (行き先の変更・逮捕) で場面から抜けさせる
 function crowdDetach(a){ if(a.crowd) CR.detach(CROWD_STATE, crowdCtx(), a); }
 

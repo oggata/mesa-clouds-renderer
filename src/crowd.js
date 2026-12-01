@@ -51,6 +51,25 @@ const DEFAULTS = Object.freeze({
     opening:   { secs:30, r:9, gawk:0.60, flee:0,    max:6, ringR:2.0 },
   },
   stimMax:      3,    // 同時に起きていてよい出来事の数
+  // ── 場所ごとの居方 (立ち位置と動作) ──
+  // 建物の種類 → そのまわりに置く立ち位置の種類。
+  //   bench  … 公園・グラウンドの縁に腰かける
+  //   window … 店先で品物を眺める
+  //   hang   … コンビニの前でたむろする (2 人ずつ向かい合う)
+  //   wait   … 駅前で待つ
+  //   view   … 寺社・博物館の前で眺める
+  //   sweep  … 店員が店先を掃く (店の側からだけ使う)
+  spots: {
+    park:['bench'], ground:['bench'],
+    shop:['window','sweep'], mall:['window','sweep'], supermarket:['window','sweep'],
+    conbini:['window','hang','sweep'], cafe:['sweep'], ramen:['sweep'], bento:['sweep'],
+    station:['wait'], temple:['view'], museum:['view'],
+  },
+  spotPer:  { bench:4, window:2, hang:2, wait:3, view:2, sweep:1 },   // 1 軒あたりの数
+  spotSecs: { bench:[25,60], window:[10,25], hang:[25,60], wait:[15,40], view:[15,35], sweep:[15,30] },
+  spotR:        7,    // 暇な人が立ち位置を探す距離 (セル)
+  spotP:        0.02, // 暇な 1 秒あたりに立ち位置へ向かう確率
+  spotShare:    0.25, // 屋外の人のうち、立ち位置に居てよい割合 (歩いている人を残す)
   // ── 歩き ──
   stepPerSec:   0.85, // セル/秒 (ふだんの歩きと同じくらい)
 });
@@ -63,8 +82,11 @@ function createState(opts){
     queues: new Map(),       // 店のキー -> {key, st, slots:[[x,y]...], face:[x,y], line:[agent...]}
     scenes: [],              // 言い争い {a, b, cx, cy, t0, until, watchers:[], mediator}
     stims:  [],              // 周りの出来事 {kind, x, y, until, label, gawkers:[]}
+    spots:  [],              // 立ち位置 {key, kind, x, y, fx, fy, st}
+    spotStamp: -1,           // spots を作ったときの街の版 (建物が変わったら作り直す)
+    taken:  new Map(),       // 立ち位置の key -> そこに居る住民
     stats: { queued:0, served:0, gaveUp:0, maxLine:0, fights:0, watchers:0, friends:0, mediated:0, byType:{},
-             stims:{}, gawk:0, film:0, fled:0 },
+             stims:{}, gawk:0, film:0, fled:0, spotUse:{} },
   };
 }
 
@@ -356,6 +378,85 @@ function secondStims(S, ctx, alive){
   }
 }
 
+// ── 場所ごとの居方 ──────────────────────────────────────────────────────────
+// 建物のまわりの通れるセルに立ち位置を置く。位置はセルの中で建物側へ少し寄せ、
+// 動作に合った向き (建物 / 公園 / 相手) を持たせる。街の版 (ctx.stamp) が変わったら作り直す。
+function buildSpots(S, ctx){
+  if(S.spotStamp===ctx.stamp) return;
+  S.spotStamp=ctx.stamp; S.spots=[];
+  for(const st of ctx.structs()){
+    const kinds=S.cfg.spots[ctx.typeName(st)];
+    if(!kinds || st.state!=='open') continue;
+    const fp=st.fp||1, cx=st.r+fp/2, cy=st.c+fp/2;
+    // 建物の外周に接する通れるセル (決まった順に並べる)
+    const cells=[];
+    for(let dr=-1;dr<=fp;dr++) for(let dc=-1;dc<=fp;dc++){
+      const edge=(dr===-1||dr===fp)!==(dc===-1||dc===fp);      // 角は除く (4 近傍だけ)
+      if(!edge) continue;
+      const r=st.r+dr, c=st.c+dc;
+      if(ctx.passable(r+0.5, c+0.5)) cells.push([r,c]);
+    }
+    if(!cells.length) continue;
+    for(const kind of kinds){
+      const n=S.cfg.spotPer[kind]||1;
+      if(kind==='hang'){
+        // 1 つのセルに 2 人、向かい合わせ
+        const [r,c]=cells[0];
+        const ux=(r+0.5)-cx, uy=(c+0.5)-cy, L=Math.hypot(ux,uy)||1, px=-uy/L*0.28, py=ux/L*0.28;
+        S.spots.push({key:`${st.r}_${st.c}:hang0`, kind, st, x:r+0.5+px, y:c+0.5+py, fx:r+0.5-px, fy:c+0.5-py});
+        S.spots.push({key:`${st.r}_${st.c}:hang1`, kind, st, x:r+0.5-px, y:c+0.5-py, fx:r+0.5+px, fy:c+0.5+py});
+        continue;
+      }
+      for(let i=0;i<Math.min(n, cells.length);i++){
+        // 種類ごとに使うセルをずらす (店先と掃く人が同じ点にならないように)
+        const [r,c]=cells[(i + (kind==='sweep'?1:0) + (kind==='wait'?1:0)) % cells.length];
+        const ux=cx-(r+0.5), uy=cy-(c+0.5), L=Math.hypot(ux,uy)||1;
+        const x=r+0.5+ux/L*0.28, y=c+0.5+uy/L*0.28;
+        S.spots.push({key:`${st.r}_${st.c}:${kind}${i}`, kind, st, x, y, fx:cx, fy:cy});
+      }
+    }
+  }
+}
+
+// a をいちばん近い空いた立ち位置へ向かわせる。kinds の種類だけ、maxDist セル以内。
+//   opts.st … その建物の立ち位置だけ (店員の掃除)。opts.secs … 居る長さを上書き
+function takeSpot(S, ctx, a, kinds, maxDist, opts){
+  buildSpots(S, ctx);
+  const o=opts||{};
+  let best=null, bd=Infinity;
+  for(const sp of S.spots){
+    if(!kinds.includes(sp.kind) || S.taken.has(sp.key)) continue;
+    if(o.st && sp.st!==o.st) continue;
+    const d=Math.hypot(sp.x-a.x, sp.y-a.y);
+    if(d<=maxDist && d<bd){ bd=d; best=sp; }
+  }
+  if(!best) return null;
+  const [lo,hi]=S.cfg.spotSecs[best.kind]||[20,40];
+  const secs=o.secs || (lo+(hi-lo)*ctx.rng());
+  S.taken.set(best.key, a);
+  a.crowd={ kind:'spot', spot:best, act:best.kind, tx:best.x, ty:best.y, fx:best.fx, fy:best.fy,
+            leaveAt:ctx.now+secs*1000, back:o.back||null, idle:!!o.idle };
+  S.stats.spotUse[best.kind]=(S.stats.spotUse[best.kind]||0)+1;
+  return best;
+}
+
+function freeSpot(S, a){
+  const C=a.crowd;
+  if(C && C.kind==='spot' && C.spot && S.taken.get(C.spot.key)===a) S.taken.delete(C.spot.key);
+}
+
+function secondSpots(S, ctx, alive){
+  for(const [k, a] of [...S.taken]){
+    if(!alive.has(a) || !a.crowd || a.crowd.kind!=='spot' || a.crowd.spot.key!==k){ S.taken.delete(k); continue; }
+    const C=a.crowd;
+    // 時間まで居る。ただし用事ができたら (お腹が空いた、勤務が終わった等) すぐ切り上げる
+    if(ctx.now < C.leaveAt && ctx.isOpen(C.spot.st) && ctx.keepSpot(a, C)) continue;
+    S.taken.delete(k);
+    a.crowd=null;
+    ctx.release(a, C.back ? 'back' : 'spot', C.back || C.spot.st);
+  }
+}
+
 // ── 毎 tick / 毎秒 ───────────────────────────────────────────────────────────
 function stepTick(S, ctx, dtSec){
   for(const a of ctx.agents) if(a.crowd) walkTo(a, ctx, dtSec, S.cfg);
@@ -365,6 +466,7 @@ function stepSecond(S, ctx){
   secondQueues(S, ctx, alive);
   secondScenes(S, ctx, alive);
   secondStims(S, ctx, alive);
+  secondSpots(S, ctx, alive);
 }
 
 // 住民を場面から外す (逮捕・転出・強制的な行き先変更など、外の都合で抜けるとき)。
@@ -372,6 +474,7 @@ function stepSecond(S, ctx){
 function detach(S, ctx, a){
   const C=a.crowd; if(!C) return;
   if(C.kind==='queue'){ leaveQueue(S, a); return; }
+  if(C.kind==='spot'){ freeSpot(S, a); a.crowd=null; return; }
   if(C.stim){ const g=C.stim.gawkers, i=g.indexOf(a); if(i>=0) g.splice(i,1); a.crowd=null; return; }
   const sc=C.sc; a.crowd=null;
   if(!sc) return;
@@ -383,5 +486,6 @@ function detach(S, ctx, a){
 module.exports = {
   DEFAULTS, createState, busy,
   shouldQueue, joinQueue, leaveQueue, startFight, endFight, detach, emit,
+  buildSpots, takeSpot,
   stepTick, stepSecond, makeSlots,
 };
