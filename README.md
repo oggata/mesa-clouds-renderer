@@ -212,6 +212,9 @@ data/
 3. **チェックポイントを確認** → `ckpt_persona_multi_v5.pt` は同じ `TRAINING_SCHEMA` なら自動再開される。報酬・教師・観測設計を変えたら `TRAINING_SCHEMA` を上げること（古い ckpt が自動で無効化され、手動削除が要らない）。
 4. ランタイム再起動 → すべて実行。FPV のサンプル画像で「店が描けてるか」を確認。
 5. 学習後、`persona_multi.onnx`・`persona_multi_meta.json`・`dinov2_vits14.onnx` を `data/` にコピーし、`MOVE_MODE=policy node server.js` で起動する。モデルが不足しているペルソナは自動的に pursuit へフォールバックする。
+   > **2026-12 時点の注意**: `MOVE_MODE=policy` は server.js で選べなくなっている (8 月から bc / wm / pursuit のみ)。
+   > DINOv2 の重み `dinov2_vits14.onnx.data` もリポジトリから外してある (`git show de42f83:data/dinov2_vits14.onnx.data` で戻せる)。
+   > いま目線で歩かせるなら `MOVE_MODE=bc` か `MOVE_MODE=wm` (docs/brain-layers.md の D)。
 
 > **エクスポート前の閉ループ検証**: `validate_persona_multi()` が未学習マップで方策を走らせ、
 > 移動率・到着数・衝突率が基準を満たさなければ `RuntimeError` で配備を止める（ONNX 自体は書き出し済み）。
