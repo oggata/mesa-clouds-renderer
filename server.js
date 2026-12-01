@@ -8753,6 +8753,20 @@ const vecTeleworkable = a => !!(a.work && a.home && !a.owns && !a.school && !isC
 const WALK_A = VEC.vec({active:.35, novelty:.25, nature:.15, social:.1});
 
 // 住民 a にとっての候補 (公開の建物 + 自宅 + 職場/学校 + 街を歩く)
+// 店の前の行列を見て避ける。列の長さ 1 人あたり QUEUE_AVOID だけ点が下がる
+//   (1 セル歩く手間 TRAVEL_W=0.035 の約 2 倍)。列が見えるのは近く (QUEUE_SEE セル以内) か、
+//   スマホ時代以降 (混み具合を調べられる)。諦めたばかりの店は大きく下げて、すぐまた選ばない。
+const QUEUE_AVOID = envNum('QUEUE_AVOID', 0.07);
+const QUEUE_SEE   = envNum('QUEUE_SEE', 8);
+function queueWaitFor(a, p){
+  if(!CROWD_ON) return 0;
+  const ban=a._queueBan;
+  if(ban && ban.key===p.key && simNow()<ban.until) return 1;
+  const q=CROWD_STATE.queues.get(p.key);
+  if(!q || !q.line.length || q.line.includes(a)) return 0;
+  if(techEra()<2 && Math.hypot(p.r-a.x, p.c-a.y) > QUEUE_SEE) return 0;
+  return QUEUE_AVOID*q.line.length;
+}
 function vecCandidates(a){
   const era=techEra(), day=gameDay(), out=[];
   const dist=(r,c)=>Math.hypot(r-a.x, c-a.y);
@@ -8760,7 +8774,8 @@ function vecCandidates(a){
   for(const p of vecPublicPlaces()){
     out.push({key:p.key, kind:'place', typeName:p.typeName, r:p.r, c:p.c, A:p.A, price:p.price, st:p.st,
       dist:dist(p.r,p.c), jit:jit(p.key),
-      fam:VEC_FAM*prefOf(a, p.key) + TASTE_W*tasteZ(a, p.st.typeIdx) + (isCurious(a, p.key)?TASTE_CURIOUS:0)});
+      fam:VEC_FAM*prefOf(a, p.key) + TASTE_W*tasteZ(a, p.st.typeIdx) + (isCurious(a, p.key)?TASTE_CURIOUS:0),
+      wait:queueWaitFor(a, p)});
   }
   if(a.home){
     out.push({key:'home', kind:'home', typeName:'home', r:a.home[0], c:a.home[1],

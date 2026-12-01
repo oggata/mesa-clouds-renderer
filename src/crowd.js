@@ -25,7 +25,7 @@
 const DEFAULTS = Object.freeze({
   // ── 行列 ──
   // 席数。ここに書いた業種だけ並ぶ。屋台・弁当屋は持ち帰りなので席が少ない。
-  seats:      { ramen:3, gyudon:4, kiosk:2, bento:2, cafe:4 },
+  seats:      { ramen:2, gyudon:4, kiosk:2, bento:2, cafe:6 },   // ラーメンはカウンター、喫茶店は広い
   queueMax:   7,      // これ以上の列には並ばない (諦めて他を探す)
   queueGap:   0.55,   // 前の人との間隔 (セル)
   giveUpSec:  120,    // これだけ待っても進まなければ諦める (人によって ±40%)
@@ -38,6 +38,7 @@ const DEFAULTS = Object.freeze({
   ringR:        1.9,  // 輪の半径 (セル)
   mediateAfter: 5,    // 始まってから仲裁が入るまで (秒)
   mediateRel:   0.25, // 当事者とこれだけ親しい野次馬が仲裁に入れる
+  friendReach:  1.6,  // 知り合いは watchR のこの倍の距離からでも見に来る
   mediateEase:  0.10, // 仲裁で減る恨み
   // ── 歩き ──
   stepPerSec:   0.85, // セル/秒 (ふだんの歩きと同じくらい)
@@ -50,7 +51,7 @@ function createState(opts){
     cfg,
     queues: new Map(),       // 店のキー -> {key, st, slots:[[x,y]...], face:[x,y], line:[agent...]}
     scenes: [],              // 言い争い {a, b, cx, cy, t0, until, watchers:[], mediator}
-    stats: { queued:0, served:0, gaveUp:0, maxLine:0, fights:0, watchers:0, mediated:0 },
+    stats: { queued:0, served:0, gaveUp:0, maxLine:0, fights:0, watchers:0, friends:0, mediated:0, byType:{} },
   };
 }
 
@@ -122,6 +123,7 @@ function joinQueue(S, ctx, a, st){
             tx:q.slots[k][0], ty:q.slots[k][1], fx:shop[0], fy:shop[1] };
   q.line.push(a);
   S.stats.queued++;
+  const tn=ctx.typeName(st); S.stats.byType[tn]=(S.stats.byType[tn]||0)+1;
   if(q.line.length>S.stats.maxLine) S.stats.maxLine=q.line.length;
   return true;
 }
@@ -186,15 +188,20 @@ function startFight(S, ctx, a, b){
   a.crowd={ kind:'fight', sc, tx:ctx.passable(...pa)?pa[0]:a.x, ty:ctx.passable(...pa)?pa[1]:a.y, fx:b.x, fy:b.y };
   b.crowd={ kind:'fight', sc, tx:ctx.passable(...pb)?pb[0]:b.x, ty:ctx.passable(...pb)?pb[1]:b.y, fx:a.x, fy:a.y };
   S.scenes.push(sc); S.stats.fights++;
-  // 野次馬。近い順に、気づいた人が確率で来る。輪の立ち位置は当事者の脇を空けて並べる
-  const near=ctx.nearby(cx, cy, cfg.watchR)
+  // 野次馬。当事者の知り合いは少し遠くからでも駆けつけ、必ず来る (仲裁に入れるのはこの人たち)。
+  //   知らない人は近い順に、気づいた人が確率で来る。輪の立ち位置は当事者の脇を空けて並べる
+  //   ★ 以前は近さだけで選んでいたので、輪に当事者の知り合いがほぼ居らず、仲裁が一度も起きなかった。
+  const relTo=w=>Math.max(ctx.relOf(w, a), ctx.relOf(w, b));
+  const near=ctx.nearby(cx, cy, cfg.watchR*cfg.friendReach)
     .filter(w=>w!==a && w!==b && ctx.canWatch(w))
-    .sort((p,q)=>Math.hypot(p.x-cx,p.y-cy)-Math.hypot(q.x-cx,q.y-cy) || (p.aid<q.aid?-1:1));
+    .map(w=>({w, d:Math.hypot(w.x-cx,w.y-cy), rel:relTo(w)}))
+    .filter(e=>e.d<=cfg.watchR || e.rel>=cfg.mediateRel)
+    .sort((p,q)=>((q.rel>=cfg.mediateRel)-(p.rel>=cfg.mediateRel)) || (p.d-q.d) || (p.w.aid<q.w.aid?-1:1));
   const base=Math.atan2(uy, ux)+Math.PI/2;     // 当事者を結ぶ線と直角の方向から埋める
-  for(const w of near){
+  for(const {w, rel} of near){
     if(sc.watchers.length>=cfg.watchMax) break;
-    const p=cfg.watchP*(0.5+ctx.curiosity(w));
-    if(ctx.rng()>=p) continue;
+    const p = rel>=cfg.mediateRel ? 1 : cfg.watchP*(0.5+ctx.curiosity(w));
+    if(p<1 && ctx.rng()>=p) continue;
     // 両側に交互に置く: 直角方向 ±、少しずつ回す
     const i=sc.watchers.length;
     const side=(i%2===0)?0:Math.PI, spread=(Math.floor(i/2))*0.55*((i%4<2)?1:-1);
@@ -207,6 +214,7 @@ function startFight(S, ctx, a, b){
     if(!spot) continue;
     w.crowd={ kind:'watch', sc, tx:spot[0], ty:spot[1], fx:cx, fy:cy };
     sc.watchers.push(w); S.stats.watchers++;
+    if(rel>=cfg.mediateRel) S.stats.friends++;
   }
   ctx.onFight(sc);
   return sc;
@@ -247,6 +255,7 @@ function secondScenes(S, ctx, alive){
         }
         // 仲裁が入ると早めに収まる
         sc.until=Math.min(sc.until, ctx.now+4000);
+        S.stats.mediated++;
         ctx.onMediate(sc, best);
       }
     }

@@ -203,6 +203,7 @@ function match(d, cands, opt) {
     s -= TRAVEL_W * k.dist * (0.6 + (o.fatigue || 0));
     s -= THRIFT_W * (k.price || 0) * (o.thrift || 0.5) * 0.3;
     s += (k.fam || 0) + (k.jit || 0);
+    s -= (k.wait || 0);                  // 店の前の行列 (server.js が見える列の長さから入れる)
     if (k.key === o.current) s += STICK;
     k._s = s;
     if (s > bestS) { bestS = s; best = k; }
