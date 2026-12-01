@@ -4615,6 +4615,14 @@ const FOOT_DECAY   = envNum('FOOT_DECAY', 0.9);     // 昇格しなかったセ�
 const ROAD_MAX_SHARE    = envNum('ROAD_MAX_SHARE', 0.50);   // 道/(道+空き地) がこれを超えたら削る
 const ROAD_BACK_PER_DAY = Math.max(0, Math.round(tempoUp(envNum('ROAD_BACK_PER_DAY', 3))));
 const ROAD_USE_DECAY    = envNum('ROAD_USE_DECAY', 0.6);    // 道の通行量の日次減衰 (踏み跡より速い)
+// 道の太り (2x2 がまるごと道)。踏み跡は人気の店の前で面になって踏まれるので、
+// 割合 (ROAD_MAX_SHARE) だけ見ていると一帯がべた塗りの道になる
+// (本番 36 日目: 道 160 マスに 2x2 の塊が 25 か所)。
+//   ・踏み跡を道にするとき、2x2 の塊を作るセルは選ばない
+//   ・すでにある塊は 1 日 ROAD_THIN_PER_DAY マスずつ、通行量の少ない順に空き地へ戻す
+// ROAD_THIN=0 で両方とも切れる (比べる用)。
+const ROAD_THIN         = process.env.ROAD_THIN !== '0';
+const ROAD_THIN_PER_DAY = Math.max(0, Math.round(tempoUp(envNum('ROAD_THIN_PER_DAY', 2))));
 // 地面の摩耗表現。踏み跡の絶対数だけで塗ると、人数が多い街では空き地が全部
 // 茶色になってしまう (300体で1分で 500 踏み)。**上位何%か**で塗り、
 // WEAR_1/WEAR_2 は「これ以下では塗らない」下限として使う。
@@ -9363,6 +9371,23 @@ const latestNews = (n, forTicker) => {
 // 絶対閾値ではなく「今日いちばん踏まれた空き地を N 本だけ道にする」日次ランキング。
 // エージェント数や TICK が変わっても1日の変化量が一定に保たれ、
 // 「毎朝2本ずつ道が伸びる」という配信のリズムにもなる。
+// (r,c) を道にすると、道だけの 2x2 ができるか (= 道が太る)。
+function wouldWidenRoad(r,c){
+  const R=(rr,cc)=>(rr===r&&cc===c) || (rr>=0&&rr<GRID&&cc>=0&&cc<GRID&&MAP[rr][cc]===ROAD);
+  for(const [a,b] of [[-1,-1],[-1,0],[0,-1],[0,0]])
+    if(R(r+a,c+b)&&R(r+a+1,c+b)&&R(r+a,c+b+1)&&R(r+a+1,c+b+1)) return true;
+  return false;
+}
+// 道のセル (r,c) が道だけの 2x2 の一部か。
+const inRoadBlock=(r,c)=>MAP[r][c]===ROAD && wouldWidenRoad(r,c);
+// 道路の太り具合: 道だけの 2x2 の数 (早送りのログと検証用)
+function roadBlockCount(){
+  let n=0;
+  for(let r=0;r<GRID-1;r++)for(let c=0;c<GRID-1;c++)
+    if(MAP[r][c]===ROAD&&MAP[r+1][c]===ROAD&&MAP[r][c+1]===ROAD&&MAP[r+1][c+1]===ROAD) n++;
+  return n;
+}
+
 function promoteFootpaths(day){
   const nearRoad=(r,c)=>MW.D4.some(([dr,dc])=>{
     const nr=r+dr, nc=c+dc;
@@ -9382,6 +9407,7 @@ function promoteFootpaths(day){
   let n=0;
   for(const [f,r,c] of cand){
     if(n>=ROAD_PER_DAY) break;
+    if(ROAD_THIN && wouldWidenRoad(r,c)) continue;   // 道を太らせない (線として伸ばす)
     MAP[r][c]=ROAD; CITY.foot[r*GRID+c]=0; CITY.roadUse[r*GRID+c]=seed; n++; CITY.stats.roadsBorn++;
     // 道は道を呼ぶ: 周囲の踏み跡を持ち上げて、点ではなく線として伸びやすくする
     for(let dr=-1;dr<=1;dr++)for(let dc=-1;dc<=1;dc++){
@@ -9450,6 +9476,23 @@ function decayRoads(day){
         CITY.foot[r*GRID+c]=0;              // 戻したてを翌日また道にしない
         n++; CITY.stats.roadsGone=(CITY.stats.roadsGone||0)+1;
       }
+    }
+  }
+  // 太った道を細らせる。割合が上限以下でも、塊になっているところだけは削る。
+  //   消すのは塊の一部で、消しても周りの道が切れないセル (simple point) だけ。
+  if(ROAD_THIN && ROAD_THIN_PER_DAY>0){
+    const cells=[];
+    for(let r=0;r<GRID;r++)for(let c=0;c<GRID;c++)
+      if(inRoadBlock(r,c)) cells.push([CITY.roadUse[r*GRID+c], r, c]);
+    cells.sort((a,b)=>a[0]-b[0] || a[1]-b[1] || a[2]-b[2]);   // 通行量の少ない順
+    let k=0;
+    for(const [,r,c] of cells){
+      if(k>=ROAD_THIN_PER_DAY) break;
+      if(!inRoadBlock(r,c) || !roadSimplePoint(r,c)) continue;   // 消すたびに変わるので毎回見る
+      MAP[r][c]=OTHER;
+      CITY.roadUse[r*GRID+c]=0;
+      CITY.foot[r*GRID+c]=0;
+      k++; n++; CITY.stats.roadsGone=(CITY.stats.roadsGone||0)+1;
     }
   }
   // 通行量の減衰。踏み跡より速く落として「最近使われていない道」を早めに拾う
@@ -19549,6 +19592,7 @@ async function fastRun(){
         + `con=${CITY.structs.filter(x=>x.state==='construction').length} `
         + `inc=${WIT_STATE.log.length} rng=${RNG.draws()}`);
       const tr=trappedAgents();
+      console.log(`[RoadBlocks] ${d} ${roadBlockCount()} road=${MAP.flat().filter(v=>v===ROAD).length}`);
       console.log(`[Trapped] ${d} ${tr.length}/${agents.length} sealed=${sealedStructs().length}`
         + (tr.length ? ' '+tr.slice(0,8).map(a=>{ const st=structAt(a.indoors[0],a.indoors[1]);
             return `${a.def.name}@${a.indoors.join(',')}${st?`(fp${st.fp||'?'})`:''}`; }).join(' ') : ''));
