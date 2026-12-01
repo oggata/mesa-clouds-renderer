@@ -296,13 +296,13 @@ function nearestOpenCell(map, world, br, bc) {
 }
 
 /**
- * 建物から出る。structAt は doorCell を参照。
+ * 建物から出る。structAt と comp は doorCell を参照 (comp を渡すと連結成分を計算し直さない)。
  * 玄関が無ければ近くの通れるセルへ出す (nearestOpenCell)。街に通れるセルが 1 つも無いときだけ false。
  */
-function exitBuilding(agent, map, world, structAt) {
+function exitBuilding(agent, map, world, structAt, comp) {
   if (!agent.indoors) return true;
   const [br, bc] = agent.indoors;
-  const door = doorCell(map, world, br, bc, structAt) || nearestOpenCell(map, world, br, bc);
+  const door = doorCell(map, world, br, bc, structAt, comp) || nearestOpenCell(map, world, br, bc);
   if (!door) return false;
   agent.x = door[0] + 0.5; agent.y = door[1] + 0.5;
   agent.th = Math.atan2(bc - door[1], br - door[0]) + Math.PI;  // 建物に背を向ける

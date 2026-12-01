@@ -4453,6 +4453,19 @@ let MAP=makeMap(GRID,42), BUILDINGS=[];
 // 到達可能性の判定は world.js の largestComponent / reachableBuildings に統合。
 // 区画の奥で四方を囲まれた建物は通行可能領域から孤立し、湧いても動けず経路も
 // 引けない。ALIGNED では makeMap が入口を作って補修するので発生しない。
+// 通れる領域の最大連結成分 (MAP の)。住民が建物から出るたびに玄関を探すので、毎回 BFS すると
+//   人口が多いと重い (1000 人で全体の約 4%)。地図の中身の指紋 (2 本のハッシュ) が同じ間は使い回す。
+//   ★ 版の番号で管理しないのは、MAP を書き換える経路 (工事・取り壊し・道・広がり) が多く、
+//     どこか 1 つで番号を上げ忘れると古い成分で玄関を探してしまうため。
+let _compCache={h1:0, h2:0, comp:null, map:null};
+function mapComp(){
+  let h1=0, h2=0x9e3779b9|0;
+  for(let r=0;r<MAP.length;r++){ const row=MAP[r];
+    for(let c=0;c<row.length;c++){ const v=row[c]; h1=(Math.imul(h1,31)+v)|0; h2=(Math.imul(h2^v,16777619))|0; } }
+  if(_compCache.comp && _compCache.map===MAP && _compCache.h1===h1 && _compCache.h2===h2) return _compCache.comp;
+  _compCache={h1, h2, comp:MW.largestComponent(MW.passableMask(MAP, WORLD)), map:MAP};
+  return _compCache.comp;
+}
 function rebuildBuildings(map){
   BUILDINGS.length=0;
   // 通行可能領域の最大連結成分に接する建物だけがゴール/拠点になれる。
@@ -8798,6 +8811,49 @@ function vecPublicPlaces(){
   _vecPlaceCache={key, list};
   return list;
 }
+// ── 候補を「知っている場所」に絞る ──
+//   以前は住民が毎回、街のすべての公開の建物 (1000 人の街で約 350 軒) を採点していた。
+//   建物の数も人口と一緒に増えるので、計算は人口の二乗で重くなる (400 人で全体の 51%)。
+//   人も街の全部を比べて行き先を決めはしない。候補は次の和にする:
+//     ・業種ごとに近い VEC_NEAR_K 軒 (VEC_BUCKET セル四方の区画の中心から測る)
+//     ・行きつけ (prefOf が正の店)・いま向かっている所・口コミで気になっている店
+//   同じ業種の中では、遠い店を選ぶ理由 (行きつけ) は候補に残るので、選ぶ先はほとんど変わらない。
+//   VEC_NEAR_K=0 で従来どおり全部を比べる。
+const VEC_NEAR_K = Math.max(0, Math.round(envNum('VEC_NEAR_K', 3)));
+const VEC_BUCKET = Math.max(1, Math.round(envNum('VEC_BUCKET', 4)));
+let _vecNear={list:null, buckets:null, byKey:null, nb:0};
+let _vecMark=new Int32Array(0), _vecGen=0;
+const _vecIdx=[];
+function vecNearIndex(list){
+  if(_vecNear.list===list) return _vecNear;
+  const nb=Math.ceil(GRID/VEC_BUCKET), buckets=new Array(nb*nb), byKey=new Map(), byType=new Map();
+  list.forEach((p,i)=>{ byKey.set(p.key, i); if(!byType.has(p.typeName)) byType.set(p.typeName, []); byType.get(p.typeName).push(i); });
+  for(let br=0;br<nb;br++) for(let bc=0;bc<nb;bc++){
+    const x=br*VEC_BUCKET+VEC_BUCKET/2, y=bc*VEC_BUCKET+VEC_BUCKET/2, out=[];
+    for(const idx of byType.values()){
+      if(idx.length<=VEC_NEAR_K){ out.push(...idx); continue; }
+      const ds=idx.map(i=>[Math.hypot(list[i].r-x, list[i].c-y), i]).sort((u,v)=>u[0]-v[0]||u[1]-v[1]);
+      for(let k=0;k<VEC_NEAR_K;k++) out.push(ds[k][1]);
+    }
+    buckets[br*nb+bc]=Int32Array.from(out.sort((u,v)=>u-v));
+  }
+  _vecNear={list, buckets, byKey, nb};
+  if(_vecMark.length<list.length) _vecMark=new Int32Array(list.length*2);
+  return _vecNear;
+}
+// a の候補になる場所の添字 (昇順 = 従来の並び順を保つ。同点のときの選び方を変えないため)
+function vecKnownPlaces(a, list){
+  const N=vecNearIndex(list), nb=N.nb;
+  const br=Math.max(0, Math.min(nb-1, Math.floor(a.x/VEC_BUCKET)));
+  const bc=Math.max(0, Math.min(nb-1, Math.floor(a.y/VEC_BUCKET)));
+  _vecGen++; _vecIdx.length=0;
+  const add=i=>{ if(i!=null && _vecMark[i]!==_vecGen){ _vecMark[i]=_vecGen; _vecIdx.push(i); } };
+  for(const i of N.buckets[br*nb+bc]) add(i);
+  if(a.pref) for(const k in a.pref) if(a.pref[k].s>0) add(N.byKey.get(k));
+  if(a.lastVecKey) add(N.byKey.get(a.lastVecKey));
+  if(a.curious && a.curious.until>simNow()) add(N.byKey.get(a.curious.key));
+  return _vecIdx.sort((u,v)=>u-v);
+}
 const vecTeleworkable = a => !!(a.work && a.home && !a.owns && !a.school && !isCourier(a) && !isCop(a));
 const WALK_A = VEC.vec({active:.35, novelty:.25, nature:.15, social:.1});
 
@@ -8820,7 +8876,11 @@ function vecCandidates(a){
   const era=techEra(), day=gameDay(), out=[];
   const dist=(r,c)=>Math.hypot(r-a.x, c-a.y);
   const jit=k=>(VEC_JITTER>0 ? (_vecHash(a.aid+':'+day+':'+k)-0.5)*2*VEC_JITTER : 0);
-  for(const p of vecPublicPlaces()){
+  const places=vecPublicPlaces();
+  const pick=VEC_NEAR_K>0 ? vecKnownPlaces(a, places) : null;
+  const nP=pick ? pick.length : places.length;
+  for(let j=0;j<nP;j++){
+    const p=places[pick ? pick[j] : j];
     out.push({key:p.key, kind:'place', typeName:p.typeName, r:p.r, c:p.c, A:p.A, price:p.price, st:p.st,
       dist:dist(p.r,p.c), jit:jit(p.key),
       fam:VEC_FAM*prefOf(a, p.key) + TASTE_W*tasteZ(a, p.st.typeIdx) + (isCurious(a, p.key)?TASTE_CURIOUS:0),
@@ -8937,10 +8997,40 @@ function bpolReport(){
 }
 
 let _vecUnmetTalkAt=0;
+// ── 決め直しは「何か変わったとき」だけ ──
+//   欲求 (VEC_QUANT 刻み)・居場所 (区画)・時刻 (30 分)・日・建物の版・行き先・家/職場 などが
+//   前回の決定と同じなら、照合をやり直さずに前回の決定を使う。結果は照合し直しても同じはずの所だけ。
+//   VEC_REUSE=0 で毎回照合する。B 層の記録/網と TRACE のときは使わない (毎回の記録が要るため)。
+const VEC_REUSE = process.env.VEC_REUSE !== '0';
+const VEC_QUANT = envNum('VEC_QUANT', 20);
+function vecSig(a, d){
+  let s=cityStamp+'|'+Math.floor(gameHour()*2)+'|'+gameDay()+'|'+(vecIsNight()?1:0)
+    +'|'+Math.floor(a.x/VEC_BUCKET)+','+Math.floor(a.y/VEC_BUCKET)
+    +'|'+(a.indoors?a.indoors[0]+','+a.indoors[1]:'o')+'|'+a.mode+'|'+(a.lastVecKey||'')
+    +'|'+(a.home?a.home[0]+','+a.home[1]:'')+'|'+(a.work?a.work[0]+','+a.work[1]:'')+'|'+(a.school?1:0)
+    +'|'+(a.curious && a.curious.until>simNow() ? a.curious.key : '')
+    +'|'+(a._queueBan && a._queueBan.until>simNow() ? 1 : 0)
+    +'|'+(CROWD_ON ? CROWD_STATE.queues.size : 0)
+    +'|'+Math.round((a.fatigue||0)*10);
+  for(let c=0;c<VEC.NC;c++) s+='|'+Math.round(d[c]*VEC_QUANT);
+  return s;
+}
+let _vecReused=0, _vecFresh=0;
 function vecDecide(a){
   if(a._vec && (_simTicks - a._vecAt) < VEC_EVERY && a._vecAt<=_simTicks) return a._vec;
   const din=B_ON ? vecDesireInput(a) : null;
   const d=din ? VEC.desire(din, _vecDes) : vecDesire(a);
+  const reuse=VEC_REUSE && !B_ON && !VEC_WHY;
+  const sig=reuse ? vecSig(a, d) : null;
+  if(reuse && a._vec && a._vecSig===sig){
+    const m=a._vec;
+    m.desire.set(d);
+    a._vecAt=_simTicks; _vecReused++;
+    if(CITY && !MW.isIndoors(a) && VEC.isUnmet(m)) vecNoteUnmet(a, m);
+    return m;
+  }
+  _vecFresh++;
+  a._vecSig=sig;
   const cands=vecCandidates(a);
   const tr=traitsOf(a);
   const vopt={current:a.lastVecKey, fatigue:a.fatigue||0, thrift:tr[4]};
@@ -12549,7 +12639,7 @@ function pickNextDrop(a){
 // 建物 (br,bc) の玄関まで歩かせる。玄関 = 通行可の隣接セルなので、建物には入らない。
 //   hold=true にして到着時に mode='hold' で止める (そのまま徘徊に戻ると業務が途切れる)。
 function delivWalkTo(a, br, bc){
-  const door=MW.doorCell(MAP, WORLD, br, bc, structAt);
+  const door=MW.doorCell(MAP, WORLD, br, bc, structAt, mapComp());
   if(!door) return false;
   // すでに玄関に立っているなら歩く必要がない。到着状態にして次の位相へ進ませる。
   if(Math.floor(a.x)===door[0] && Math.floor(a.y)===door[1]){
@@ -15819,7 +15909,7 @@ async function stepAll(){
     //     hold 側の continue に食われて「建物から出る判定」に永久に到達しない。
     //     欲求だけ溜まり続けて街から人が消える。
     if(MW.isIndoors(a)){
-      if(shouldLeaveBuilding(a) && MW.exitBuilding(a, MAP, WORLD, structAt)) enterWander(a);
+      if(shouldLeaveBuilding(a) && MW.exitBuilding(a, MAP, WORLD, structAt, mapComp())) enterWander(a);
       continue;
     }
     if(a.mode==='hold'){
@@ -20600,7 +20690,7 @@ function crowdSpots(){
       // 立ち位置が空いていなければ出ない (先に確かめてから外へ出す)
       CR.buildSpots(CROWD_STATE, ctx);
       if(!CROWD_STATE.spots.some(sp=>sp.st===st && sp.kind==='sweep' && !CROWD_STATE.taken.has(sp.key))) continue;
-      if(!MW.exitBuilding(a, MAP, WORLD, structAt)) continue;
+      if(!MW.exitBuilding(a, MAP, WORLD, structAt, mapComp())) continue;
       if(CR.takeSpot(CROWD_STATE, ctx, a, ['sweep'], 4, {st, back:st})){ a.mode='hold'; a.path=null; a.pathIdx=0; }
       else ctx.release(a, 'back', st);
       continue;
@@ -20854,6 +20944,7 @@ async function fastRun(){
   fastReport(gameDay(), t0);
   console.log('[JobsJSON] '+JSON.stringify(jobsReport()));
   console.log('[CrowdJSON] '+JSON.stringify(CROWD_STATE.stats));
+  console.log('[VecJSON] '+JSON.stringify({fresh:_vecFresh, reused:_vecReused, nearK:VEC_NEAR_K, reuse:VEC_REUSE}));
   if(WALK_EVAL) walkEvalReport();     // tools/bc-eval.js が拾う 1 行
   bpolReport();                       // B_MODE=net のときだけ (tools/b-eval.js が拾う)
   traceClose();                       // TRACE_FILE=… のときだけ
