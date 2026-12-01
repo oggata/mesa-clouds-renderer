@@ -14399,7 +14399,10 @@ const UNSTICK_MODE = (process.env.UNSTICK_MODE==='release') ? 'release' : 'steer
 // MOVE_MODE=bc だけは受け付ける: pursuit を真似た小さい CNN (data/bc_policy.onnx) で歩く。
 //   モデルが無い/読めないときは policy と同じく pursuit へ落ちる (stepAll の usePursuit)。
 //   ★ policy (DINOv2) は従来どおり選べないまま。既定はいままでと同じ 'pursuit'。
-const MOVE_MODE = process.env.MOVE_MODE==='bc' ? 'bc' : 'pursuit';
+//   MOVE_MODE=wm は bc と同じ方策を「目 (画像→潜在)」と「頭 (潜在→操作)」に分け、目は WM_LOOK tick に 1 回だけ回す。
+//   見ていない間は世界モデル (data/wm_latent.onnx) が自分の動きから潜在を進める = 頭の中で補って歩く (wmPrefetch)。
+const MOVE_MODE = ['bc','wm'].includes(process.env.MOVE_MODE) ? process.env.MOVE_MODE : 'pursuit';
+const BC_WALK = MOVE_MODE==='bc' || MOVE_MODE==='wm';   // 学習した D 層で歩く (bc も wm も同じ操作の出し方)
 // pursuit の per-tick 分割 (大きいほど**遅い**)。1意思決定ぶんの変位を何 tick に
 // 分けて消化するか。5 だと 0.25セル/tick で、見ている側が目で追うには速すぎた。
 // 8 で 0.625 倍 = 落ち着いて歩く速さになる。**歩行アニメの位相は「実際に進んだ
@@ -14739,7 +14742,7 @@ function stepNavigate(a){
   //     到着は「玄関のセルに入ったか」(MW.hasArrived) なので、玄関を狙えば足りる。
   //   ★ 見通せる点が無ければ、いま向かっている点 (pathIdx) まで寄せる。経路は 4 近傍なので、
   //     隣のセルの点への直線は 2 セルの長方形の中に収まり、必ず通れる。
-  if(MOVE_MODE==='pursuit' || MOVE_MODE==='bc' || !hasUsablePolicy(a)){
+  if(MOVE_MODE==='pursuit' || BC_WALK || !hasUsablePolicy(a)){
     const L=a.path.length, last=a.path[L-1];
     if(L>=2 && ti===L-1 && MAP[last[0]][last[1]]===BUILDING && ti>a.pathIdx) ti--;
     for(;;){
@@ -15411,7 +15414,7 @@ function unstickAction(a, move, rot){
 //                  どうすればいいかを一度も見ない。真似た住民はまさにそこへ迷い込むので、そこを撮り足す。
 const BC_RECORD = process.env.BC_RECORD === '1';
 const BC_DAGGER = BC_RECORD && MOVE_MODE === 'bc';
-const BC_ON     = BC_RECORD || MOVE_MODE === 'bc';
+const BC_ON     = BC_RECORD || BC_WALK;
 const BC_EVERY  = Math.max(1, Math.round(envNum('BC_EVERY', 5)));      // 1 人を何 tick ごとに撮るか
 const BC_SKILL_EVERY = Math.max(1, Math.round(envNum('BC_SKILL_EVERY', 10)));   // 運ぶ・散歩の人 (WALK_SKILLS=1 のとき)
 const BC_MAX    = Math.max(1, Math.round(envNum('BC_MAX', 5000)));     // 上限サンプル数 (ディスク対策)
@@ -15549,10 +15552,16 @@ function bcSetup(spec, auxSpec){
 const _bcQ = v => v<=0 ? 0 : v>=1 ? 255 : Math.round(v*255);
 // 1 人ぶんの観測。**記録と推論の両方がここを通る。**
 function bcObserve(a){
+  return {img:bcImgOf(a), aux:bcAuxOf(a), x:a.x, y:a.y, th:a.th};
+}
+function bcImgOf(a){
   const W=bcCfg.w, H=bcCfg.h, HW=W*H;
   const f=renderFPImageCfg(MAP, a, bcCfg, agents);      // CHW [0,1]。共有バッファなのですぐ写す
   const img=new Uint8Array(HW*3);
   for(let p=0;p<HW;p++){ img[p*3]=_bcQ(f[p]); img[p*3+1]=_bcQ(f[HW+p]); img[p*3+2]=_bcQ(f[2*HW+p]); }
+  return img;
+}
+function bcAuxOf(a){
   // buildAux は walk 観測を作るついでに a.crowdL などを書き換える (computeWalkAux)。
   // 観測は「見るだけ」にしたいので、書き換わる 4 つを退避して戻す。
   const sv0=a.crowdL, sv1=a.crowdR, sv2=a.carTtc, sv3=a.walkTick;
@@ -15563,7 +15572,7 @@ function bcObserve(a){
     const k=bcSkills.indexOf(walkSkillOf(a)); ax[aux.length+(k<0?0:k)]=1;
     aux=ax;
   }
-  return {img, aux, x:a.x, y:a.y, th:a.th};
+  return aux;
 }
 
 // ── 記録 ──
@@ -15642,7 +15651,7 @@ let _bcModelPath=null;
 let bcSession=null, bcInImg='image', bcInAux='aux', bcOutLogits=null, bcOutSpeed=null, _bcErrLogged=false;
 let bcOutStop=null, bcStopThr=0.5, bcOutTurn=null;
 async function loadBcPolicy(){
-  if(MOVE_MODE!=='bc') return;
+  if(!BC_WALK) return;
   const mp=process.env.BC_MODEL ? path.resolve(process.env.BC_MODEL) : path.join(__dirname,'data','bc_policy.onnx');
   const metaP=mp.replace(/\.onnx$/, '_meta.json');
   _bcModelPath=mp;
@@ -15675,6 +15684,7 @@ async function loadBcPolicy(){
     await sess.run({[bcInImg]:new ort.Tensor('float32', new Float32Array(3*H*W), [1,3,H,W]),
                     [bcInAux]:new ort.Tensor('float32', new Float32Array(A), [1,A])});
     bcSession=sess;
+    if(MOVE_MODE==='wm') await loadWm(mp);
     console.log(`[BC] ${path.basename(mp)} OK  in=${bcInImg}(3x${H}x${W}),${bcInAux}(${A})  `
       + `out=${bcOutLogits}${bcOutSpeed?','+bcOutSpeed:''}${bcOutStop?','+bcOutStop+'(≥'+bcStopThr+')':''}`
       + `${bcOutTurn?','+bcOutTurn:''}`
@@ -15694,8 +15704,9 @@ async function bcPrefetch(){
     if(!_bcTexWarned){ console.warn('[BC] レイキャスタのテクスチャが無い → 記録しません'); _bcTexWarned=true; }
     rec=false;
   }
-  const inf = MOVE_MODE==='bc' && !!bcSession;
+  const inf = BC_WALK && !!bcSession;
   if(!rec && !inf) return;
+  if(inf && MOVE_MODE==='wm' && wmEye){ await wmPrefetch(); return; }   // 世界モデルモード (記録は WM_RECORD で別に撮る)
   const batch=[];
   for(let i=0;i<agents.length;i++){
     const a=agents[i];
@@ -15722,6 +15733,17 @@ async function bcPrefetch(){
   try{
     const out=await bcSession.run({[bcInImg]:new ort.Tensor('float32', im, [N,3,H,W]),
                                    [bcInAux]:new ort.Tensor('float32', ax, [N,A])});
+    bcApplyOut(out, batch.map(b=>b[0]), batch.map(b=>b[1].aux));
+  }catch(e){
+    if(!_bcErrLogged){ console.warn('[BC] 推論失敗 → pursuit へ戻します:', e.message); _bcErrLogged=true; }
+    bcSession=null; _bcActs.clear();
+  }
+}
+
+
+// 方策の出力 (logits/speed/stop/turn) を住民ごとの操作にする。bc と wm で共通。
+function bcApplyOut(out, who, auxs){
+    const N=who.length;
     const lg=out[bcOutLogits].data, sp=bcOutSpeed?out[bcOutSpeed].data:null, st=bcOutStop?out[bcOutStop].data:null;
     const tn=bcOutTurn?out[bcOutTurn].data:null;
     for(let n=0;n<N;n++){
@@ -15731,7 +15753,7 @@ async function bcPrefetch(){
       let act = (l0>=l1 && l0>=l2) ? 0 : (l1>=l2 ? 1 : 2);
       let speed = sp ? Math.max(0, Math.min(1, sp[n])) : null;
       if(st && st[n]>=bcStopThr) speed=0;                // 止まって向き直る (速度 0 → 回頭は rot×pivotRate)
-      const a=batch[n][0], carTtc=batch[n][1].aux[14];
+      const a=who[n], carTtc=auxs[n][14];
       // 直前の tick も止まって向き直っていたら、その向きを続ける (BC_PIVOT_KEEP)。
       //   車を待って止まっている (car_ttc<1) ときは向きを変えないのが正しいので触らない
       if(BC_PIVOT_KEEP>0 && speed===0 && carTtc>=1 && a._bcPd && a._bcPdT===stepCount-1){
@@ -15740,10 +15762,125 @@ async function bcPrefetch(){
       }
       _bcActs.set(a, {act, speed, carTtc, turn: tn ? Math.max(0, Math.min(WALK_CFG.pivotRate, tn[n])) : null});
     }
-  }catch(e){
-    if(!_bcErrLogged){ console.warn('[BC] 推論失敗 → pursuit へ戻します:', e.message); _bcErrLogged=true; }
-    bcSession=null; _bcActs.clear();
+}
+
+// ── 世界モデルモード (MOVE_MODE=wm) ─────────────────────────────────────────
+// 目線の画像を潜在 (128 次元) にする「目」は重い (1 人 約 0.24ms + 描画)。操作を出す「頭」は軽い
+// (1000 人で 0.4ms)。そこで目は WM_LOOK tick に 1 回だけ回し、見ていない tick は
+//   WM_PRED=1 … 世界モデル (data/wm_latent.onnx) が「前の潜在 + 自分の動き + いまの aux」から潜在を進める
+//   WM_PRED=0 … 前に見た潜在をそのまま使う (世界モデルが何を足しているかを測る対照)
+// 頭は毎 tick、全員ぶんを 1 回の run で回す。aux (目的地の向き・近くの人・障害物のレイなど) は地図から作る
+// 安い観測なので毎 tick 新しい。目と頭は bc_policy.onnx を割っただけ (tools/split-bc.py) なので、
+// WM_LOOK=1 なら MOVE_MODE=bc と同じ操作になる。
+//   見る順番は住民ごとに位相をずらす (通し番号 + tick)。カメラの位置には依らないので、遠くの人も同じ規則で歩く。
+//   外に出た直後・前の tick に歩いていなかった人は必ず見る (古い潜在は別の場所の記憶なので使わない)。
+// WM_RECORD=1 … 学習データ (潜在の列) を WM_DIR に書く。正解の潜在が要るので WM_LOOK=1 で回すこと。
+const WM_LOOK   = Math.max(1, Math.round(envNum('WM_LOOK', 8)));
+const WM_PRED   = process.env.WM_PRED !== '0';
+const WM_RECORD = process.env.WM_RECORD === '1' && MOVE_MODE==='wm';
+const WM_DIR    = process.env.WM_DIR ? path.resolve(process.env.WM_DIR) : path.join(__dirname, 'data', 'wm');
+let wmEye=null, wmHead=null, wmNet=null, wmZDim=0, wmRec=null;
+const _wmStat={looks:0, preds:0, stale:0, heads:0, tEye:0, tHead:0, tPred:0, tObs:0};
+async function loadWm(mp){
+  const eyeP=mp.replace(/bc_policy\.onnx$/, 'bc_eye.onnx'), headP=mp.replace(/bc_policy\.onnx$/, 'bc_head.onnx');
+  if(!fs.existsSync(eyeP) || !fs.existsSync(headP)){
+    console.warn(`[WM] ${path.basename(eyeP)} / ${path.basename(headP)} が無い (python tools/split-bc.py で作る) → bc と同じく毎 tick 見ます`);
+    return;
   }
+  wmEye=await ort.InferenceSession.create(eyeP, ORT_OPTS);
+  wmHead=await ort.InferenceSession.create(headP, ORT_OPTS);
+  const z=await wmEye.run({image:new ort.Tensor('float32', new Float32Array(3*bcCfg.h*bcCfg.w), [1,3,bcCfg.h,bcCfg.w])});
+  wmZDim=z.feat.dims[1];
+  const wp=process.env.WM_MODEL ? path.resolve(process.env.WM_MODEL) : path.join(__dirname,'data','wm_latent.onnx');
+  if(WM_PRED && fs.existsSync(wp)){
+    wmNet=await ort.InferenceSession.create(wp, ORT_OPTS);
+    console.log(`[WM] ${path.basename(wp)} OK  in=${wmNet.inputNames.join(',')}`);
+  }else if(WM_PRED) console.warn(`[WM] ${path.basename(wp)} が無い → 見ていない間は古い潜在のまま (WM_PRED=0 と同じ)`);
+  console.log(`[WM] 目=${path.basename(eyeP)} 頭=${path.basename(headP)} 潜在=${wmZDim} 次元  見る間隔=${WM_LOOK} tick  補完=${wmNet?'世界モデル':'古い潜在'}`);
+  if(WM_RECORD){
+    if(WM_LOOK!==1) console.warn('[WM] WM_RECORD は正解の潜在が要るので WM_LOOK=1 で回すこと (今は見ていない tick を飛ばして書く)');
+    fs.mkdirSync(WM_DIR, {recursive:true});
+    const seed=+(process.env.SIM_SEED||CITY_SEED||0);
+    const f=path.join(WM_DIR, `wm_s${seed}_${Date.now().toString(36)}.f32`);
+    wmRec={fd:fs.openSync(f,'w'), file:f, rows:0, cols:5+bcAuxDim()+wmZDim, max:Math.round(envNum('WM_MAX', 2e6))};
+    fs.writeFileSync(f.replace(/\.f32$/,'.json'), JSON.stringify({cols:wmRec.cols, layout:['aid','tick','x','y','th',`aux${bcAuxDim()}`,`z${wmZDim}`],
+      aux_dim:bcAuxDim(), z_dim:wmZDim, seed, pop:NUM_AGENTS, look:WM_LOOK, policy:path.basename(mp)}, null, 1));
+    console.log(`[WM] 記録 → ${f}`);
+  }
+}
+// 前の tick からの自分の動き (前の向きで見た 前/横 の変位と、向きの変化)。目を閉じていても体は自分の動きを知っている
+// 住民の通し番号 (aid は "H#12" のような文字列なので末尾の数を使う)。見る順番の位相と記録の列分けに使う
+function wmNum(a){
+  if(a._wmN==null){ const m=/(\d+)$/.exec(String(a.aid)); a._wmN = m ? +m[1] : 0; }
+  return a._wmN;
+}
+function wmMotion(a){
+  const p=a._wmPose; if(!p) return [0,0,0];
+  const dx=a.x-p[0], dy=a.y-p[1], c=Math.cos(p[2]), s=Math.sin(p[2]);
+  let dth=a.th-p[2]; while(dth>Math.PI) dth-=2*Math.PI; while(dth<-Math.PI) dth+=2*Math.PI;
+  return [dx*c+dy*s, -dx*s+dy*c, dth];
+}
+async function wmPrefetch(){
+  const Z=wmZDim, A=bcAuxDim(), H=bcCfg.h, W=bcCfg.w, HW=H*W;
+  const all=[], look=[], pred=[];
+  let t0=process.hrtime.bigint();
+  for(const a of agents){
+    if(a.atDoor || MW.isIndoors(a)){ a._wmZ=null; continue; }   // 屋内に入ったら記憶は捨てる
+    const cont = !!a._wmZ && a._wmT===stepCount-1;
+    const e={a, aux:bcAuxOf(a), img:null};
+    if(!cont || (wmNum(a)+stepCount)%WM_LOOK===0){ e.img=bcImgOf(a); look.push(e); }
+    else pred.push(e);
+    all.push(e);
+  }
+  const t1=process.hrtime.bigint(); _wmStat.tObs+=Number(t1-t0)/1e6;
+  if(!all.length) return;
+  try{
+    // 1) 見る人: 目で潜在を作り直す
+    if(look.length){
+      const N=look.length, im=new Float32Array(N*3*HW);
+      for(let n=0;n<N;n++){ const g=look[n].img, o=n*3*HW;
+        for(let p=0;p<HW;p++){ im[o+p]=g[p*3]/255; im[o+HW+p]=g[p*3+1]/255; im[o+2*HW+p]=g[p*3+2]/255; } }
+      const z=(await wmEye.run({image:new ort.Tensor('float32', im, [N,3,H,W])})).feat.data;
+      for(let n=0;n<N;n++) look[n].a._wmZ=z.slice(n*Z,(n+1)*Z);
+      _wmStat.looks+=N;
+    }
+    const t2=process.hrtime.bigint(); _wmStat.tEye+=Number(t2-t1)/1e6;
+    // 2) 見ない人: 世界モデルで潜在を 1 tick 進める (無ければ古い潜在のまま)
+    if(pred.length){
+      if(wmNet){
+        const N=pred.length, zi=new Float32Array(N*Z), mo=new Float32Array(N*3), ax=new Float32Array(N*A);
+        for(let n=0;n<N;n++){ const e=pred[n]; zi.set(e.a._wmZ, n*Z); mo.set(wmMotion(e.a), n*3); ax.set(e.aux, n*A); }
+        const zo=(await wmNet.run({z:new ort.Tensor('float32', zi, [N,Z]), motion:new ort.Tensor('float32', mo, [N,3]),
+                                   aux:new ort.Tensor('float32', ax, [N,A])})).z_next.data;
+        for(let n=0;n<N;n++) pred[n].a._wmZ=zo.slice(n*Z,(n+1)*Z);
+        _wmStat.preds+=N;
+      }else _wmStat.stale+=pred.length;
+    }
+    const t3=process.hrtime.bigint(); _wmStat.tPred+=Number(t3-t2)/1e6;
+    // 3) 全員: 頭で操作を出す
+    const N=all.length, zi=new Float32Array(N*Z), ax=new Float32Array(N*A);
+    for(let n=0;n<N;n++){ zi.set(all[n].a._wmZ, n*Z); ax.set(all[n].aux, n*A); }
+    const out=await wmHead.run({feat:new ort.Tensor('float32', zi, [N,Z]), aux:new ort.Tensor('float32', ax, [N,A])});
+    bcApplyOut(out, all.map(e=>e.a), all.map(e=>e.aux));
+    _wmStat.heads+=N; _wmStat.tHead+=Number(process.hrtime.bigint()-t3)/1e6;
+    if(wmRec && wmRec.rows<wmRec.max){
+      const row=new Float32Array(wmRec.cols*look.length); let k=0;
+      for(const e of look){ const a=e.a;
+        row.set([wmNum(a), stepCount, a.x, a.y, a.th], k); row.set(e.aux, k+5); row.set(a._wmZ, k+5+A); k+=wmRec.cols; }
+      fs.writeSync(wmRec.fd, Buffer.from(row.buffer, 0, k*4)); wmRec.rows+=look.length;
+    }
+    for(const e of all){ e.a._wmT=stepCount; e.a._wmPose=[e.a.x, e.a.y, e.a.th]; }
+  }catch(e){
+    if(!_bcErrLogged){ console.warn('[WM] 推論失敗 → pursuit へ戻します:', e.message); _bcErrLogged=true; }
+    bcSession=null; wmEye=null; _bcActs.clear();
+  }
+}
+function wmReport(){
+  if(MOVE_MODE!=='wm' || !wmEye) return;
+  const s=_wmStat, r=v=>Math.round(v*10)/10;
+  console.log('[WmJSON] '+JSON.stringify({look:WM_LOOK, pred:!!wmNet, looks:s.looks, preds:s.preds, stale:s.stale, heads:s.heads,
+    lookPct:r(100*s.looks/Math.max(1,s.heads)), msObs:r(s.tObs), msEye:r(s.tEye), msPred:r(s.tPred), msHead:r(s.tHead),
+    recRows:wmRec?wmRec.rows:0}));
 }
 
 // ── 歩き方の比較 (WALK_EVAL=1、tools/bc-eval.js が読む) ──────────────────────
@@ -15933,8 +16070,8 @@ async function stepAll(){
     let rot =((meta&&meta.rotPerDecision)||ROT_PER_DECISION_DEF)/INFER_EVERY;
     // MOVE_MODE=bc: この tick の操作が出ていればそれで歩く。出ていない人 (モデル無し・
     // 推論失敗・tick の途中で外に出た人) は pursuit で歩かせる (policy の未配備と同じ扱い)。
-    const bcOut = MOVE_MODE==='bc' ? _bcActs.get(a) : undefined;
-    const usePursuit = MOVE_MODE==='pursuit' || (MOVE_MODE==='bc' ? !bcOut : !hasUsablePolicy(a));
+    const bcOut = BC_WALK ? _bcActs.get(a) : undefined;
+    const usePursuit = MOVE_MODE==='pursuit' || (BC_WALK ? !bcOut : !hasUsablePolicy(a));
     // bc は pursuit を毎 tick 真似たものなので、歩幅も pursuit と同じ刻み・同じ個人差にする
     if(usePursuit || bcOut){   // 毎tick再計算なので大きめステップで機敏に (policyの÷INFER_EVERYは不要)
       const sub=PURSUIT_SUB;
@@ -20946,6 +21083,7 @@ async function fastRun(){
   console.log('[CrowdJSON] '+JSON.stringify(CROWD_STATE.stats));
   console.log('[VecJSON] '+JSON.stringify({fresh:_vecFresh, reused:_vecReused, nearK:VEC_NEAR_K, reuse:VEC_REUSE}));
   if(WALK_EVAL) walkEvalReport();     // tools/bc-eval.js が拾う 1 行
+  wmReport();                         // 世界モデルモード: 見た回数・補った回数・時間の内訳
   bpolReport();                       // B_MODE=net のときだけ (tools/b-eval.js が拾う)
   traceClose();                       // TRACE_FILE=… のときだけ
   // 掃引 (tools/agglo-sweep.js) が拾う 1 行。**人が読む行とは別に出す** —
