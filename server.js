@@ -913,8 +913,42 @@ function floorSample(r, c, fr, fc){
 // 他エージェントをビルボードとして壁の手前に重ねる。
 // **social aux と同じ相手を描くこと。** 視覚と数値センサが別の相手を指すと、
 // 方策が両者を結び付けられない。
+// ── 観測用の近傍 (bc / wm の prefetch の間だけ) ──
+// buildAux の social と FPV の人の描画は、1 人ごとに全住民を舐めていた (1000 人で 1 tick 100 万回)。
+// prefetch の間は誰も動かないので、そのあいだだけ住民をセルに配って近くだけ見る。
+// 返す順番は agents の並びのまま (描画は後の人が上に重なる / 同じ距離なら先の人が選ばれる) なので、
+// 全員を舐めたときと結果は 1 bit も変わらない。prefetch の外 (動いている最中) では全員を返す。
+const OBS_CELL = 8;
+let _obsGrid = null;
+function obsGridBegin(){
+  const g=new Map();
+  for(let i=0;i<agents.length;i++){
+    const a=agents[i], k=(Math.floor(a.x/OBS_CELL)+32768)*65536+(Math.floor(a.y/OBS_CELL)+32768);
+    let arr=g.get(k); if(!arr) g.set(k, arr=[]);
+    arr.push(i);
+  }
+  _obsGrid={g, list:agents};
+}
+function obsGridEnd(){ _obsGrid=null; }
+// (x,y) から R 以内 (正方形で拾うので取りこぼしは無い) に居るかもしれない住民を、agents の並び順で
+function obsNear(x, y, R){
+  if(!_obsGrid || _obsGrid.list!==agents) return agents;
+  const g=_obsGrid.g, idx=[];
+  const r0=Math.floor((x-R)/OBS_CELL), r1=Math.floor((x+R)/OBS_CELL);
+  const c0=Math.floor((y-R)/OBS_CELL), c1=Math.floor((y+R)/OBS_CELL);
+  for(let r=r0;r<=r1;r++) for(let c=c0;c<=c1;c++){
+    const arr=g.get((r+32768)*65536+(c+32768));
+    if(arr) for(let j=0;j<arr.length;j++) idx.push(arr[j]);
+  }
+  if(idx.length>1) idx.sort((p,q)=>p-q);
+  const out=new Array(idx.length);
+  for(let j=0;j<idx.length;j++) out[j]=agents[idx[j]];
+  return out;
+}
+
 function drawAgentSprites(buf, cfg, self, others, zbuf){
   const W=cfg.w, H=cfg.h, HW=H*W, half=Math.tan(cfg.fov/2);
+  if(others===agents) others=obsNear(self.x, self.y, SPRITE_MAX_DIST);
   for(const o of others){
     if(o===self || o.indoors) continue;                  // 屋内の人は見えない
     const dx=o.x-self.x, dy=o.y-self.y;
@@ -1117,7 +1151,7 @@ function buildAux(agent, meta){
   //   誰も見えていなければ 0 のまま (= 人が視界に入って初めて反応する)。
   const sHalf=(meta.socialFovDeg*Math.PI/180)*0.5;
   let best=Infinity,ox=0,oy=0;
-  for(const o of agents){
+  for(const o of obsNear(agent.x, agent.y, meta.socialRange)){
     if(o===agent||!o.active) continue;
     const dx=o.x-agent.x, dy=o.y-agent.y, dd=dx*dx+dy*dy;
     if(dd>=best) continue;                                  // より近い候補だけ調べる
@@ -15697,6 +15731,11 @@ async function loadBcPolicy(){
 
 // tick の頭で、記録する人 / 推論する人の観測をまとめて作る。推論は 1 回の run で全員ぶん。
 async function bcPrefetch(){
+  if(!_bcRec && !(BC_WALK && bcSession)) return bcPrefetch0();   // 何も撮らない・推論しない tick (既定の pursuit)
+  obsGridBegin();
+  try{ await bcPrefetch0(); }finally{ obsGridEnd(); }
+}
+async function bcPrefetch0(){
   _bcPending.clear(); _bcActs.clear();
   let rec = !!_bcRec && !_bcRec.done && stepCount>=BC_START;
   if(rec && !rcTexReady){
