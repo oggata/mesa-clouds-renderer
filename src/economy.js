@@ -111,7 +111,10 @@ const isBroke   = (S, a, kind) => a.cash < priceOf(S, kind);
 //     ここを外すと、子どもが全員「無職・無一文」になって犯罪に走る
 //     (実測: 28人の村で犯罪44件。学校を入れた直後に発生した)。
 const isStudent = a => !!a.school;
-const isJobless = a => !(a.work || a.owns || a.school);
+// 働かない暮らし (学齢・年金生活・旅行者)。server.js の laborRole が a.supported に入れる。
+//   学生と同じく「無職」ではなく、生活費 (仕送り・年金・旅費) が出る。
+const isSupported = a => !!(a.school || a.supported);
+const isJobless = a => !(a.work || a.owns || isSupported(a));
 const inJail    = a => a.jail > 0;
 
 // ── 支払い ──────────────────────────────────────────────────────────────────
@@ -200,8 +203,9 @@ function stepDay(S, ctx){
     // 家賃と日々の食費。職があってもぎりぎり、無ければ確実に減っていく。
     a.cash = Math.max(0, (a.cash||0) - cfg.livingCost);
 
-    // 学生は仕送り。働いていないが困窮もしない。
-    if(isStudent(a)){
+    // 学生は仕送り、年金生活は年金、旅行者は旅費。働いていないが困窮もしない。
+    //   店を持っている人は店の売上で暮らすので、下の給料の側へ回す。
+    if(isSupported(a) && !a.owns){
       a.cash += cfg.allowance;
       a.desper = Math.max(0, (a.desper||0) - cfg.desperEase);
       a.wanted=(a.wanted||0)*cfg.wantedDecay;
@@ -328,7 +332,7 @@ function restoreAgent(a, sv){
 
 module.exports = {
   DEFAULTS, createState, setRng, initAgent,
-  honestyOf, priceOf, isBroke, isJobless, isStudent, inJail, pay,
+  honestyOf, priceOf, isBroke, isJobless, isStudent, isSupported, inJail, pay,
   willOffend, caught, shoplift, pickpocket, arrest,
   stepDay, unrest, mostDesperate,
   upkeepOf, capacityOf, workCapacityOf, buildingIncome, settleBuilding,

@@ -4493,6 +4493,51 @@ const SCHOOL_OF_PERSONA = { L:'elementary', F:'elementary', H:'junior', I:'high'
 const schoolLevelOf = a =>
   (a.def && a.def.schoolLevel) ||
   (POOL_ON ? null : SCHOOL_OF_PERSONA[a.def && a.def.id]) || null;
+
+// ── 働き方 (職業の整理) ──────────────────────────────────────────────────────
+// 以前は「学校に籍がある人」以外は**全員**に職場を配っていた。旅行者も年金生活の人も、
+// 学校がまだ無い村の子どもも勤め人になり、倉庫に配属されれば荷物を担いで歩いていた。
+//   school  … 学齢 (ペルソナの年齢の上限が 15 未満を含む)。学校が無くても働かない
+//   retired … 年金生活 / 隠居
+//   visitor … 旅行者 (街に泊まっているだけ)
+//   work    … それ以外
+// work 以外は職に就かず、economy.js が生活費を出す (a.supported)。無職扱いにすると
+// 「無職・無一文」で追い詰められて犯罪に走る (学生で実際に起きた)。
+//   ★ ペルソナは def.poolId ("tourist" 等)。def.id は行動モデルの記号 ("A"〜"N") なので使わない。
+//     年齢は def.age (makeDef がペルソナの年齢帯から引いた実年齢)。
+const NONWORK_PERSONA = { retiree:'retired', elder:'retired', tourist:'visitor' };
+const personaKey = a => (a.def && (a.def.poolId || a.def.id)) || '';
+function laborRole(a){
+  if(schoolLevelOf(a)) return 'school';
+  const d=a.def||{};
+  if(Number.isFinite(d.age) && d.age<15) return 'school';      // 保育園児など (学校の籍が無い子ども)
+  return NONWORK_PERSONA[personaKey(a)] || 'work';
+}
+const worksForPay = a => laborRole(a)==='work';
+// 店を始められる人。旅行者と未成年は起業しない (大学生の起業家は残す)。
+const canFound = a => laborRole(a)!=='visitor' && !(a.def && Number.isFinite(a.def.age) && a.def.age<18);
+
+// ペルソナの職業に合う職場 (建物の名前)。空きがあればここを優先する。
+//   ここに無い職業 (大工・農家・作家…) は、倉庫と警察以外のどこかに勤める。
+const JOB_PLACE_NAMES = {
+  office:['office','tower'], sales:['office','tower'], engineer:['office','tower'],
+  designer:['office','tower'], newgrad:['office','tower','post'], realtor:['office'],
+  reporter:['office','cityhall'], banker:['bank','post'],
+  cafe:['cafe','kiosk'], 'night-clerk':['conbini','supermarket'], ramen:['ramen','gyudon'],
+  baker:['bento','supermarket','shop'], florist:['shop','mall'], bookshop:['shop','library'],
+  watchmaker:['shop','mall'], barber:['shop','mall'],
+  courier:['warehouse','post'], nurse:['hospital','pharmacy'], doctor:['hospital'],
+  pharmacist:['pharmacy','hospital'], librarian:['library'], curator:['museum','temple'],
+  painter:['museum'], fortune:['temple'], guard:['police','bank'], firefighter:['police'],
+};
+const JOB_PLACE = Object.fromEntries(Object.entries(JOB_PLACE_NAMES)
+  .map(([k,v])=>[k, v.map(IDX_OF).filter(t=>t!=null)]));
+// 誰でも入れるわけではない職場。職業が合う人か、どこへでも行ける勤め人だけ。
+//   倉庫 = 配達員、警察 = 警官。ここに医者や画家が回ると絵として変になる。
+const RESTRICTED_WORK = new Set(['warehouse','police'].map(IDX_OF).filter(t=>t!=null));
+const GENERIC_LABOR   = new Set(['courier','jobseeker','newgrad','office','sales','freelancer']);
+const jobFits    = (a, t) => { const P=JOB_PLACE[personaKey(a)]; return !!(P && P.includes(t)); };
+const mayWorkAt  = (a, t) => !RESTRICTED_WORK.has(t) || jobFits(a, t) || GENERIC_LABOR.has(personaKey(a));
 const CARE_IDX = ['hospital','pharmacy'].map(IDX_OF).filter(v=>v!=null);        // 病気
 const BUY_IDX  = ['conbini','supermarket','shop','mall'].map(IDX_OF).filter(v=>v!=null); // 買い物
 // 店も雇用の場にする (economy.js)。ここが閉まると本当に人が職を失う。
@@ -7818,14 +7863,31 @@ function assignHomes(){
     const pick=pool.length ? pool[Math.floor(RNG.R()*pool.length)] : null;
     a.school = pick ? [pick.r, pick.c] : null;
   }
+  // 勤め先を 1 つ選ぶ。職業に合う空きがあればそこ、無ければ入ってよい所 (mayWorkAt) で
+  //   take と同じ規則 (spread なら一番空いている所)。全部満員なら一番空いている所へ。
+  const takeWork=a=>{
+    const vacant=st=>(wocc[st.r+'_'+st.c]||0) < capOfWork(st.typeIdx, st);
+    const fit=workStructs.filter(st=>jobFits(a, st.typeIdx) && vacant(st));
+    if(fit.length) return take(fit, wocc, capOfWork, true);
+    const ok=workStructs.filter(st=>mayWorkAt(a, st.typeIdx));
+    return ok.length ? take(ok, wocc, capOfWork, ECON_ON) : null;
+  };
   for(const a of agents){
     if(!a.home) a.home=take(homeStructs, occ, (t, st)=>homeCapOf(st));
+    // 職に就かない人 (学齢・年金生活・旅行者)。店主はそのまま (自分の店を持っている)。
+    const role=laborRole(a);
+    a.supported = role==='work' ? null : role;
+    if(role!=='work' && !a.owns){
+      if(a.work){ const k=cellKey(a.work); if(wocc[k]) wocc[k]--; }
+      if(a.deliv) delivEndRun(a);
+      a.work=null; a.jobless=-1; continue;
+    }
     // 学生は働かない (通学が本業)
     if(isStudent(a)){ a.work=null; a.jobless=-1; continue; }
     if(a.work) continue;
     // 失業してすぐには次が見つからない。ここに間があるから生活が傾く。
     if(ECON_ON && a.jobless>=0 && a.jobless < ECO_STATE.cfg.jobSearchDays) continue;
-    a.work=take(workStructs, wocc, capOfWork, ECON_ON);
+    a.work=takeWork(a);
     if(a.work && ECON_ON && a.jobless>=0){
       a.jobless=-1; ECO_STATE.stats.jobsFound++;
     }
@@ -9776,7 +9838,7 @@ function pickTypeFor(cat){
 function pickFounder(cat){
   let best=null, bestScore=0;
   for(const a of agents){
-    if(a.owns) continue;
+    if(a.owns || !canFound(a)) continue;
     const sc=((a.def&&a.def.enterprise)||0) * ((a.unmetBy&&a.unmetBy[cat])||0);
     if(sc>bestScore){ bestScore=sc; best=a; }
   }
@@ -9784,7 +9846,7 @@ function pickFounder(cat){
   // 誰も不満を溜めていない場合 (強制発火や起動直後) は起業性向で重み付け抽選する。
   // 「誰かが建てた」より「Cole が建てた」のほうがニュースとして強いので、
   // 店主なしにはしない。
-  const pool=agents.filter(a=>!a.owns && ((a.def&&a.def.enterprise)||0)>0);
+  const pool=agents.filter(a=>!a.owns && canFound(a) && ((a.def&&a.def.enterprise)||0)>0);
   if(!pool.length) return null;
   let sum=0; for(const a of pool) sum+=a.def.enterprise;
   let r=RNG.R()*sum;
@@ -12394,11 +12456,18 @@ function staffWarehouses(){
     const cap=Math.min(crew, ECON_ON ? workCapOf(wh) : WORK_CAP);
     let need=cap - agents.filter(a=>a.work && a.work[0]===wh.r && a.work[1]===wh.c).length;
     if(need<=0) continue;
-    // 店主 (自分の店がある) と学生は引き抜かない。生活の筋が壊れる。
+    // 店主 (自分の店がある)・学生・働かない人 (旅行者や年金生活) は引き抜かない。
+    //   引き抜けるのは、配達員に向く職業 (mayWorkAt) か無職の人だけ。
+    //   職業に合う職場で働いている人 (医者が病院に居る等) もそのまま。
+    //   順番は 配達員のペルソナ → 無職 → 家が倉庫に近い人。
     const distOf=a=>a.home?Math.hypot(a.home[0]-wh.r, a.home[1]-wh.c):999;
+    const fitNow=a=>{ const st=a.work&&structAt(a.work[0],a.work[1]); return !!(st && jobFits(a, st.typeIdx)); };
     const pool=agents
-      .filter(a=>!a.owns && !isStudent(a) && !(a.work && a.work[0]===wh.r && a.work[1]===wh.c))
-      .sort((x,y)=>((y.jobless>=0)-(x.jobless>=0)) || (distOf(x)-distOf(y)));
+      .filter(a=>!a.owns && !isStudent(a) && worksForPay(a)
+                && !(a.work && a.work[0]===wh.r && a.work[1]===wh.c)
+                && mayWorkAt(a, WAREHOUSE_IDX) && !fitNow(a))
+      .sort((x,y)=>(jobFits(y,WAREHOUSE_IDX)-jobFits(x,WAREHOUSE_IDX))
+                || ((y.jobless>=0)-(x.jobless>=0)) || (distOf(x)-distOf(y)));
     for(const a of pool){
       if(need<=0) break;
       const wasJobless = a.jobless>=0;
@@ -19558,6 +19627,26 @@ function sealedStructs(){
     && !MW.doorCell(MAP, WORLD, st.r, st.c, structAt, comp));
 }
 
+// 職業の内訳。働かない人 (laborRole≠work) が職場を持っていないか、
+//   配達員・警官がどの職業から来ているか、職業に合う職場に就けている割合。
+function jobsReport(){
+  const byRole={}, couriers={}, cops={};
+  let workers=0, employed=0, fit=0, nonworkWithJob=0;
+  for(const a of agents){
+    const role=laborRole(a), id=personaKey(a)||'?';
+    byRole[role]=(byRole[role]||0)+1;
+    if(role!=='work' && a.work && !a.owns) nonworkWithJob++;
+    if(isCourier(a)) couriers[id]=(couriers[id]||0)+1;
+    if(isCop(a)) cops[id]=(cops[id]||0)+1;
+    if(role==='work' && !a.owns){
+      workers++;
+      const st=a.work&&structAt(a.work[0],a.work[1]);
+      if(st){ employed++; if(jobFits(a, st.typeIdx)) fit++; }
+    }
+  }
+  return {byRole, nonworkWithJob, workers, employed, fit, couriers, cops};
+}
+
 async function fastRun(){
   const perSec  = Math.max(1, Math.round(1000/TICK));            // 1秒 = 何tick
   const perDay  = Math.round(DAY_MINUTES*60*1000/TICK);          // 1日 = 何tick
@@ -19600,6 +19689,7 @@ async function fastRun(){
     }
   }
   fastReport(gameDay(), t0);
+  console.log('[JobsJSON] '+JSON.stringify(jobsReport()));
   // 掃引 (tools/agglo-sweep.js) が拾う 1 行。**人が読む行とは別に出す** —
   // ログの書式を変えたときに集計側が黙って壊れるのを避けるため。
   const S=spatialStats();
