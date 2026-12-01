@@ -40,6 +40,17 @@ const DEFAULTS = Object.freeze({
   mediateRel:   0.25, // 当事者とこれだけ親しい野次馬が仲裁に入れる
   friendReach:  1.6,  // 知り合いは watchR のこの倍の距離からでも見に来る
   mediateEase:  0.10, // 仲裁で減る恨み
+  // ── 周りの出来事への反応 ──
+  // 出来事 (刺激) の種類ごとに、見に来る / 離れる の強さ・長さ・届く距離・見物の上限。
+  //   commotion … 目撃された犯罪や逮捕 (騒ぎ)
+  //   body      … 遺体が見つかった (重い。人が集まり、怖がる人は離れる)
+  //   opening   … 新しい店が開いた (明るい。好奇心の強い人がのぞきに来る)
+  stim: {
+    commotion: { secs:14, r:7, gawk:0.55, flee:0.35, max:8, ringR:2.4 },
+    body:      { secs:24, r:8, gawk:0.60, flee:0.45, max:10, ringR:2.6 },
+    opening:   { secs:30, r:9, gawk:0.60, flee:0,    max:6, ringR:2.0 },
+  },
+  stimMax:      3,    // 同時に起きていてよい出来事の数
   // ── 歩き ──
   stepPerSec:   0.85, // セル/秒 (ふだんの歩きと同じくらい)
 });
@@ -51,7 +62,9 @@ function createState(opts){
     cfg,
     queues: new Map(),       // 店のキー -> {key, st, slots:[[x,y]...], face:[x,y], line:[agent...]}
     scenes: [],              // 言い争い {a, b, cx, cy, t0, until, watchers:[], mediator}
-    stats: { queued:0, served:0, gaveUp:0, maxLine:0, fights:0, watchers:0, friends:0, mediated:0, byType:{} },
+    stims:  [],              // 周りの出来事 {kind, x, y, until, label, gawkers:[]}
+    stats: { queued:0, served:0, gaveUp:0, maxLine:0, fights:0, watchers:0, friends:0, mediated:0, byType:{},
+             stims:{}, gawk:0, film:0, fled:0 },
   };
 }
 
@@ -263,6 +276,86 @@ function secondScenes(S, ctx, alive){
   }
 }
 
+// ── 周りの出来事への反応 ──────────────────────────────────────────────────────
+// (x,y) で kind の出来事が起きた。近くの手の空いた人が、性格で見に来るか離れるかを決める。
+//   見に来る人 … 好奇心が強いほど。輪になって出来事のほうを向く。スマホ時代は撮る人も出る
+//   離れる人   … 好奇心が弱いほど (= 怖がり)。出来事から遠ざかる向きへ数セル歩いて、ふだんに戻る
+//   opts.skip  … 反応させない人 (当事者)。opts.label … 来歴に書く出来事の名前
+function emit(S, ctx, kind, x, y, opts){
+  const K=S.cfg.stim[kind]; if(!K) return null;
+  const o=opts||{};
+  if(S.stims.length>=S.cfg.stimMax) return null;
+  for(const t of S.stims) if(t.kind===kind && Math.hypot(t.x-x, t.y-y)<3) return null;   // 同じ騒ぎの二重発火
+  const st={ kind, x, y, until:ctx.now+K.secs*1000, label:o.label||kind, gawkers:[] };
+  S.stims.push(st);
+  S.stats.stims[kind]=(S.stats.stims[kind]||0)+1;
+  const skip=new Set(o.skip||[]);
+  const near=ctx.nearby(x, y, K.r)
+    .filter(w=>!skip.has(w) && ctx.canWatch(w))
+    .map(w=>({w, d:Math.hypot(w.x-x, w.y-y)}))
+    .sort((p,q)=>(p.d-q.d) || (p.w.aid<q.w.aid?-1:1));
+  let k=0;
+  for(const {w, d} of near){
+    const cur=Math.max(0, Math.min(1, ctx.curiosity(w)));
+    const u=ctx.rng();
+    const pFlee=K.flee*(1-cur), pGawk=K.gawk*(0.35+cur);
+    if(u < pFlee){
+      // 出来事から遠ざかる向きへ。通れない向きなら少しずつ回して探す
+      const base=Math.atan2(w.y-y, w.x-x), far=K.r+2-d;
+      let spot=null;
+      for(let t=0;t<7 && !spot;t++){
+        const ang=base+(t%2?1:-1)*Math.ceil(t/2)*0.45;
+        const tx=w.x+Math.cos(ang)*Math.max(2, far), ty=w.y+Math.sin(ang)*Math.max(2, far);
+        if(ctx.passable(tx, ty)) spot=[tx, ty];
+      }
+      if(!spot) continue;
+      w.crowd={ kind:'flee', stim:st, tx:spot[0], ty:spot[1], fx:spot[0], fy:spot[1], t0:ctx.now };
+      S.stats.fled++;
+      ctx.onReact(w, st, 'flee');
+      continue;
+    }
+    if(st.gawkers.length>=K.max || u >= pFlee+pGawk) continue;
+    // 輪の立ち位置。黄金角で回して、先に来た人と重ならないように置く
+    let spot=null;
+    for(let t=0;t<8 && !spot;t++){
+      const ang=(k+t)*2.39996, R=K.ringR*(1+0.18*((k+t)%3));
+      const tx=x+Math.cos(ang)*R, ty=y+Math.sin(ang)*R;
+      if(ctx.passable(tx, ty)) spot=[tx, ty];
+    }
+    k++;
+    if(!spot) continue;
+    const film = ctx.canFilm(w) && ctx.rng() < 0.3+0.5*cur;
+    w.crowd={ kind:'gawk', stim:st, film, tx:spot[0], ty:spot[1], fx:x, fy:y,
+              leaveAt:st.until + (2+ctx.rng()*6)*1000 };
+    st.gawkers.push(w);
+    S.stats.gawk++; if(film) S.stats.film++;
+    ctx.onReact(w, st, film?'film':'gawk');
+  }
+  ctx.onStim(st);
+  return st;
+}
+
+function secondStims(S, ctx, alive){
+  for(const st of [...S.stims]){
+    st.gawkers=st.gawkers.filter(w=>alive.has(w) && w.crowd && w.crowd.stim===st);
+    // 見終わった人から順に戻る (一斉に散らない)
+    for(const w of [...st.gawkers]){
+      if(ctx.now < w.crowd.leaveAt) continue;
+      st.gawkers.splice(st.gawkers.indexOf(w),1);
+      w.crowd=null; ctx.release(w, 'seen');
+    }
+    if(ctx.now>=st.until && !st.gawkers.length) S.stims.splice(S.stims.indexOf(st),1);
+  }
+  // 離れる人: 着いたら (もう歩いていなければ) ふだんに戻る。長くかかっても 20 秒で打ち切る
+  for(const a of ctx.agents){
+    const C=a.crowd;
+    if(!C || C.kind!=='flee') continue;
+    if((!C.moving && Math.hypot(a.x-C.tx, a.y-C.ty)<0.6) || ctx.now-C.t0>20000 || (C.moving===false && ctx.now-C.t0>3000)){
+      a.crowd=null; ctx.release(a, 'fled');
+    }
+  }
+}
+
 // ── 毎 tick / 毎秒 ───────────────────────────────────────────────────────────
 function stepTick(S, ctx, dtSec){
   for(const a of ctx.agents) if(a.crowd) walkTo(a, ctx, dtSec, S.cfg);
@@ -271,6 +364,7 @@ function stepSecond(S, ctx){
   const alive=new Set(ctx.agents);
   secondQueues(S, ctx, alive);
   secondScenes(S, ctx, alive);
+  secondStims(S, ctx, alive);
 }
 
 // 住民を場面から外す (逮捕・転出・強制的な行き先変更など、外の都合で抜けるとき)。
@@ -278,6 +372,7 @@ function stepSecond(S, ctx){
 function detach(S, ctx, a){
   const C=a.crowd; if(!C) return;
   if(C.kind==='queue'){ leaveQueue(S, a); return; }
+  if(C.stim){ const g=C.stim.gawkers, i=g.indexOf(a); if(i>=0) g.splice(i,1); a.crowd=null; return; }
   const sc=C.sc; a.crowd=null;
   if(!sc) return;
   if(a===sc.a || a===sc.b){ endFight(S, ctx, sc, 'broken'); return; }
@@ -287,6 +382,6 @@ function detach(S, ctx, a){
 
 module.exports = {
   DEFAULTS, createState, busy,
-  shouldQueue, joinQueue, leaveQueue, startFight, endFight, detach,
+  shouldQueue, joinQueue, leaveQueue, startFight, endFight, detach, emit,
   stepTick, stepSecond, makeSlots,
 };

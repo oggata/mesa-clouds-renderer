@@ -10587,6 +10587,11 @@ function finishConstruction(){
     //     で既に職のある人を素通りするので、全員が就職済みの街に新しい職場が建っても
     //     誰も移ってこない (実測: 倉庫が開いて丸2日、配達員 0人のままだった)。
     if(WAREHOUSE_IDX!=null && st.typeIdx===WAREHOUSE_IDX) staffWarehouses();
+    // 店や施設の開業には、好奇心の強い人がのぞきに来る (玄関の前に人だかり)。住宅と倉庫は除く
+    if(!HOME_IDX.includes(st.typeIdx) && st.typeIdx!==WAREHOUSE_IDX){
+      const door=MW.doorCell(MAP, WORLD, st.r, st.c, structAt);
+      if(door) crowdEmit('opening', door[0]+0.5, door[1]+0.5, {skip:owner?[owner]:[], label:JA_HUD?`${label}の開店`:`the opening of ${enLabel}`});
+    }
   }
 }
 
@@ -11801,6 +11806,7 @@ function stepBodies(){
     if(finder) CH.push(finder, {day, icon:'🕯', mark:true,
       ja:`${b.victim.name} を見つけてしまった`, en:`found ${b.victim.name}`});
     showCityEvent(b.r, b.c, `${b.victim.name} found dead`, 8);
+    crowdEmit('body', b.r+0.5, b.c+0.5, {skip:finder?[finder]:[], label:JA_HUD?'遺体の発見現場':'where a body was found'});
   }
 }
 
@@ -12832,6 +12838,8 @@ function settleVisit(a, st){
 let _crimeNewsAt=0;
 function crimeNews(a, en, ja, r, c, big){
   if(CITY) CITY.stats.crimes=(CITY.stats.crimes||0)+1;
+  // 人に見られた犯罪・逮捕は、その場の騒ぎになる (周りが見に来る / 離れる)
+  if(big) crowdEmit('commotion', a.x, a.y, {skip:[a], label:JA_HUD?'騒ぎ':'a commotion'});
   pushTalkLine(a.name, JA_HUD ? (big ? '見られた…' : '誰も見ていない') : (big ? 'Caught in the act.' : 'Nobody saw me.'));
   const now=simNow();
   if(!big && now-_crimeNewsAt < CRIME_NEWS_COOL_SEC*1000) return;
@@ -20345,6 +20353,7 @@ function poseOf(a){
     if(k==='mediate') return P.talk;
     if(k==='watch')   return P.look;
     if(k==='queue')   return (techEra()>=2 && (a.aid.charCodeAt(a.aid.length-1)&1)) ? P.phone : 0;
+    if(k==='gawk')    return a.crowd.film ? P.phone : P.look;
   }
   // ② 荷物を担いでいる配達員
   if(a.deliv) return P.carry;
@@ -20512,8 +20521,24 @@ function crowdCtx(){
       }
     },
     onFightEnd(){},
+    canFilm:()=>techEra()>=2,                     // スマホ時代から撮る人が出る
+    onReact(w, st, how){
+      w.mode='hold'; w.path=null; w.pathIdx=0;
+      const day=gameDay();
+      const t = how==='flee' ? {icon:'🏃', ja:`${st.label}からその場を離れた`, en:`hurried away from ${st.label}`}
+              : how==='film' ? {icon:'📱', ja:`${st.label}を携帯で撮った`, en:`filmed ${st.label} on a phone`}
+              :                {icon:'👀', ja:`${st.label}を見に行った`, en:`went to look at ${st.label}`};
+      CH.push(w, Object.assign({day}, t));
+    },
+    onStim(st){
+      if(st.gawkers.length>=3 && st.kind!=='opening')
+        news('crowd', `👥 ${st.label}に人だかり (${st.gawkers.length}人)`,
+             `A crowd of ${st.gawkers.length} gathers at ${st.label}`);
+    },
   };
 }
+// 周りの出来事を知らせる (crowd.js の emit)。CROWD=0 なら何もしない。
+function crowdEmit(kind, x, y, opts){ if(CROWD_ON) return CR.emit(CROWD_STATE, crowdCtx(), kind, x, y, opts); return null; }
 function crowdTick(dtSec){ if(CROWD_ON) CR.stepTick(CROWD_STATE, crowdCtx(), dtSec); }
 function crowdSecond(){ if(CROWD_ON) CR.stepSecond(CROWD_STATE, crowdCtx()); }
 // 外の都合 (行き先の変更・逮捕) で場面から抜けさせる
