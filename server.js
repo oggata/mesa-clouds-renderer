@@ -347,6 +347,7 @@ const RD = require('./src/roads.js');
 // three が要る server.js はテスト環境で動かせないので、ポーズの式がここに無いと
 // 「歩き方が正しいか」を実機に載せる前に確かめる手段が無くなる。
 const SK = require('./src/skeleton.js');
+const CR = require('./src/crowd.js');
 const CHARMESH = require('./src/charmesh.js');   // 型紙 → three のジオメトリ (プレビューと共用)
 const CARMESH = require('./src/carmesh.js');     // 車の型紙 (tools/preview-car.js と共用)
 // 車の出入口・経路・走行。住民 (ONNX 推論・欲求・屋内状態) とは別系統にする。
@@ -3531,13 +3532,14 @@ const WALK_ANGLES_GLSL = `
   if(_pid > 6.5 && _pid < 7.5) { _pTh=-1.0500; _pKn=1.5500; _pSh=-0.5500; _pEl=0.8500; _pLn=0.5000; _pDz=-0.1300; _pYw=0.0000; _pOs=0.0; }
   if(_pid > 7.5 && _pid < 8.5) { _pTh=0.0000; _pKn=0.2200; _pSh=-1.0500; _pEl=1.1500; _pLn=0.0000; _pDz=0.0000; _pYw=0.3000; _pOs=1.0; }
   if(_pid > 8.5 && _pid < 9.5) { _pTh=0.0000; _pKn=0.0300; _pSh=-0.2500; _pEl=0.3500; _pLn=0.0000; _pDz=0.0000; _pYw=0.0800; _pOs=1.0; }
+  if(_pid > 9.5 && _pid < 10.5) { _pTh=0.0000; _pKn=0.0800; _pSh=-0.9500; _pEl=1.2500; _pLn=0.2200; _pDz=0.0000; _pYw=0.1500; _pOs=1.0; }
     float _w = 1.0 - min(1.0, _am*2.0);       // 歩いている間はしぐさを引っ込める
     float _s = sin(_pt), _s2 = sin(_pt*1.7);
     // 揺らし。片腕だけ動かすしぐさ (手を振る/携帯) は右腕を主役にする
     float _oneR = (_isL>0.0) ? 0.0 : 1.0;
     float _armOsc = _pOs*(0.35*_s);
     // 手を振る(9)と携帯(5)は右腕だけ大きく上げる
-    float _solo = (_pid>8.5) ? 1.0 : (_pid>4.5 && _pid<5.5) ? 1.0 : 0.0;
+    float _solo = (_pid>8.5 && _pid<9.5) ? 1.0 : (_pid>4.5 && _pid<5.5) ? 1.0 : 0.0;
     float _shSolo = _solo*_oneR*((_pid>8.5) ? -1.55 : -1.05);
     float _elSolo = _solo*_oneR*((_pid>8.5) ? (1.35+0.55*_s) : 1.95);
     _thigh += _w*_pTh;
@@ -5591,6 +5593,21 @@ const ARRIVE_POSE_MS = Math.max(0, envNum('ARRIVE_POSE_SEC', 2.5))*1000;
 
 // 戻り値 true = ここで面倒を見たので呼び出し側は enterWander しないこと。
 function arriveAtBuilding(a, dst){
+  // 席が埋まっている飲食店では店の前に並ぶ。**来店 (onArrive) は入れたときに数える。**
+  //   ここで数えると、並んで諦めた人まで支払い・来店・行きつけの学習が済んでしまう。
+  //   諦めたばかりの店には並ばず、他を探す (false = 呼び出し側が行き先を選び直す)。
+  if(CROWD_ON && WORLD.solidBuildings && dst && !a.deliv && !a.research){
+    const st=structAt(dst[0], dst[1]);
+    const ctx=crowdCtx();
+    if(st && CR.shouldQueue(CROWD_STATE, ctx, st, BLDG_TYPES[st.typeIdx].name)){
+      const ban=a._queueBan;
+      if(ban && ban.key===st.r+'_'+st.c && simNow()<ban.until) return false;
+      if(CR.joinQueue(CROWD_STATE, ctx, a, st)){
+        a.path=null; a.pathIdx=0; a.mode='hold';
+        return true;
+      }
+    }
+  }
   // 到着の一言は「中に入るのか、外に留まるのか」が決まるまで保留する。
   // 保留したものは、この関数を抜けるまでに必ず流す (camArriveFlush) か、
   // 玄関で待つ人については stepAll の玄関ブロックが入館後に流す。
@@ -8171,6 +8188,9 @@ function applyEventFx(a, E){
 //     (economy.js が持っている性格をそのまま使う。同じ状況でも人によって違う)
 //   ・届いたときだけ、落とした本人にも「戻ってきた」を返す
 // 返り値: 巻き込んだ相手 (誰も居なければ null)
+const FIGHT_R = envNum('FIGHT_R', 4);   // 言い合いを場面にする距離 (セル)
+const fightFree = p => !p.crowd && !p.deliv && !p.research && !p.meet && !p.atDoor && !isCop(p)
+  && !(ECON_ON && ECO.inJail(p));
 function chainEvent(a, E, near){
   const P=EV.pairOf(E.id); if(!P) return null;
   const day=gameDay();
@@ -8197,6 +8217,14 @@ function chainEvent(a, E, near){
     const f1=SOC.bumpGrudge(SOC_STATE, a, b, G.a||0, day);
     const f2=SOC.bumpGrudge(SOC_STATE, b, a, G.b||0, day);
     if(f1||f2) onFeud(a, b);
+  }
+  // 言い合いは、二人とも外にいて手が空いていれば**その場の場面**にする。
+  //   これまでは来歴と恨みの数字だけで、画面には何も起きていなかった。
+  if(CROWD_ON && P.from==='argument' && !MW.isIndoors(a) && !MW.isIndoors(b)
+     && Math.hypot(a.x-b.x, a.y-b.y) <= FIGHT_R && fightFree(a) && fightFree(b)){
+    a.path=null; a.pathIdx=0; a.mode='hold';
+    b.path=null; b.pathIdx=0; b.mode='hold';
+    if(!CR.startFight(CROWD_STATE, crowdCtx(), a, b)){ enterWander(a); enterWander(b); }
   }
   _evStat[R.id]=(_evStat[R.id]||0)+1;
   CH.push(b, {day, icon:R.icon, ja:R.ja, en:R.en});
@@ -11210,6 +11238,7 @@ function investigate(inc){
 // そこで立ち止まってよいか。狭い道で立ち話されると通行が詰まる
 // (40日目の渋滞問題と同じ失敗をしないための制約)。
 function canTalkAt(a){
+  if(a.crowd) return false;            // 行列・言い争いの最中は立ち話しない
   const r=Math.floor(a.x), c=Math.floor(a.y);
   return openRatio(r,c) >= TALK_OPEN;
 }
@@ -12189,6 +12218,7 @@ function stepPolice(){
     if(!target) continue;
     const d=Math.hypot(target.x-cop.x, target.y-cop.y);
     if(d <= COP_GRAB){
+      crowdDetach(target);
       ECO.arrest(ECO_STATE, target);
       target.wanted=0;                       // 罪は償った扱い
       cop.chase=null; enterWander(cop);
@@ -14267,6 +14297,7 @@ function resetNavWatch(a){ a.bestD=null; a.noProg=0; a.replans=0; a.spin=0; }
 
 // A: 自由行動へ。z=0 + ランダム建物を compass の的にする (現状の既定動作)。
 function enterWander(a){
+  crowdDetach(a);
   // ★ **atDoor を必ず落とすこと。** 玄関で待っている人に enterWander が掛かると
   //   mode が 'wander' に変わり、解除処理 (mode==='hold' の中にある) へ二度と
   //   到達しない。結果 atDoor が残り続け、建物にも入らないまま「玄関で待機中」
@@ -14325,6 +14356,7 @@ function enterNavigate(a, T){
 
 // rally デバッグ用: 全員共通の1セル(dr,dc)へナビ。hold=true なら到着後その場に静止する。
 function enterNavigateTo(a, dr, dc, T, hold){
+  crowdDetach(a);
   if(!(dr>=0&&dr<GRID&&dc>=0&&dc<GRID) || !PASSABLE.has(MAP[dr][dc])) return 'bad-cell';
   const path=planPath(Math.floor(a.x), Math.floor(a.y), dr, dc);
   if(!path || path.length<1){ enterWander(a); return 'unreachable'; }
@@ -14927,6 +14959,7 @@ async function stepAll(){
   // 古いバケツに残り、直前の人を検出できないことがあった。O(N) の再配置だけで
   // 近傍検索そのものは従来どおり局所なので、毎tick最新にする価値がある。
   SOC.buildGrid(SOC_STATE, agents);
+  crowdTick(TICK/1000);          // 行列・野次馬の立ち位置への歩き
   // 重なりほどきは**毎tick**。1秒に1回だと、住民が毎秒約1セル歩くのに対して
   // 補正が粗すぎる (実測: 1Hz で重なり 3.7%→1.1%、まだ残る)。歩行側の分離
   // (WALK.separation) と同じ頻度にする。
@@ -14959,6 +14992,8 @@ async function stepAll(){
       else enterWander(a);                       // 入れなかった (満室など) → 次へ
       continue;                                  // 入った直後のtickは動かさない
     }
+    // 行列や野次馬の輪に入っている人は crowd.js が動かす (歩行・方策を通さない)
+    if(a.crowd) continue;
     // ── 屋内は物理と方策の外 ──
     //   ★ **hold の判定より先に置くこと。** 後ろに置くと、屋内かつ hold の住民が
     //     hold 側の continue に食われて「建物から出る判定」に永久に到達しない。
@@ -19391,6 +19426,14 @@ function poseOf(a){
   const P=SK.POSE;
   // ① 具合が悪い (病気は他の何より優先して見せる)
   if((a.sick||0) > 0.55) return P.sick;
+  // ①' 行列・言い争い・野次馬
+  if(a.crowd && !a.crowd.moving){
+    const k=a.crowd.kind;
+    if(k==='fight')   return P.argue;
+    if(k==='mediate') return P.talk;
+    if(k==='watch')   return P.look;
+    if(k==='queue')   return (techEra()>=2 && (a.aid.charCodeAt(a.aid.length-1)&1)) ? P.phone : 0;
+  }
   // ② 荷物を担いでいる配達員
   if(a.deliv) return P.carry;
   // ②' 実験している / 時間帯を待っている。スマホ以降は携帯で記録を取る
@@ -19465,7 +19508,106 @@ function stepUnstickWatch(){
 
 // 「ゲーム内で1秒ぶん」の生活処理。通常運転は setInterval、早送りは tick 数で呼ぶ。
 // **両方から同じものを呼ぶ**ので、早送りで挙動がズレない。
+// ── 行列と野次馬 (src/crowd.js) ────────────────────────────────────────────
+// 人気の飲食店は席が埋まると店の前に列ができ、往来の言い争いには人が集まって輪になる。
+//   CROWD=0 で切れる。場面に入っている住民は a.crowd を持ち、stepAll の歩行を通らない
+//   (crowd.js が立ち位置まで歩かせる)。
+const CROWD_ON = process.env.CROWD !== '0';
+const CROWD_STATE = CR.createState({
+  giveUpSec: envNum('QUEUE_GIVEUP_SEC', CR.DEFAULTS.giveUpSec),
+  fightSec:  envNum('FIGHT_SEC', CR.DEFAULTS.fightSec),
+  watchMax:  envNum('WATCH_MAX', CR.DEFAULTS.watchMax),
+});
+const QUEUE_BAN_SEC = envNum('QUEUE_BAN_SEC', 240);   // 諦めた店には、しばらく並ばない
+let _crowdLineNews={};                                 // 店ごとに 1 日 1 回だけ「行列」を知らせる
+function crowdOccupancy(st){
+  let n=0;
+  for(const a of agents){
+    const w=a.indoors || (a.atDoor ? [a.atDoor.r, a.atDoor.c] : null);
+    if(w && structAt(w[0], w[1])===st) n++;
+  }
+  return n;
+}
+function crowdCtx(){
+  const now=simNow();
+  return {
+    agents, now, rng:RNG.R,
+    passable:(x,y)=>{ const r=Math.floor(x), c=Math.floor(y);
+      return r>=0 && r<GRID && c>=0 && c<GRID && PASSABLE.has(MAP[r][c]); },
+    keyOf:st=>st.r+'_'+st.c,
+    isOpen:st=>st.state==='open',
+    typeName:st=>BLDG_TYPES[st.typeIdx].name,
+    occupancy:crowdOccupancy,
+    nearby:(x,y,R)=>agents.filter(b=>!MW.isIndoors(b) && Math.hypot(b.x-x, b.y-y)<=R),
+    canWatch:w=>!w.crowd && !w.deliv && !w.research && !w.meet && !w.atDoor && !w.rally
+      && !(w.talk && w.talk.until>now) && !ptActive(w) && !isCop(w)
+      && !(ECON_ON && ECO.inJail(w)) && needOf(w)!=='work' && needOf(w)!=='sleep',
+    curiosity:w=>((w.def && w.def.sociability)||0.5) + (personaKey(w)==='reporter' ? 0.4 : 0),
+    relOf:(w, p)=>SOCIAL_ON ? SOC.relOf(w, p.aid) : 0,
+    admit(a, st){
+      // 列から店に入れた = ここで初めて来店。一言は入りきった瞬間に流す (玄関の一拍と同じ)
+      _arriveHold=true;
+      try { onArrive(a, [st.r, st.c]); } finally { _arriveHold=false; }
+      a.path=null; a.pathIdx=0; a.mode='hold';
+      a.th=Math.atan2(st.c+0.5-a.y, st.r+0.5-a.x);
+      a.atDoor={ r:st.r, c:st.c, until:simNow()+ARRIVE_POSE_MS };
+    },
+    release(a, why, st){
+      if(why==='gaveup' && st){
+        a._queueBan={ key:st.r+'_'+st.c, until:simNow()+QUEUE_BAN_SEC*1000 };
+        CH.push(a, {day:gameDay(), icon:'⌛', ja:`${shopNameJa(st)}の行列をあきらめた`,
+                    en:`gave up on the line at ${shopNameEn(st)}`});
+      }
+      enterWander(a);
+    },
+    onLine(st, n){
+      const k=st.r+'_'+st.c, day=gameDay();
+      if(_crowdLineNews[k]===day) return;
+      _crowdLineNews[k]=day;
+      news('crowd', `🧍 ${shopNameJa(st)}に行列ができている (${n}人)`,
+           `A line of ${n} has formed outside ${shopNameEn(st)}`);
+      showCityEvent(st.r, st.c, JA_HUD ? `${shopNameJa(st)}に行列` : `Line at ${shopNameEn(st)}`, 8);
+    },
+    onFight(sc){
+      const day=gameDay(), n=sc.watchers.length;
+      // 見物している間は歩行も行き先の選び直しも止める (mode が wander のままだと
+      //   毎秒の選び直しで enterWander が掛かり、輪から外れてしまう)
+      for(const w of sc.watchers){ w.mode='hold'; w.path=null; w.pathIdx=0; }
+      CH.push(sc.a, {day, icon:'💢', ja:`往来で ${sc.b.name} と言い争った`, en:`argued with ${sc.b.name} in the street`});
+      CH.push(sc.b, {day, icon:'💢', ja:`往来で ${sc.a.name} と言い争った`, en:`argued with ${sc.a.name} in the street`});
+      for(const w of sc.watchers)
+        CH.push(w, {day, icon:'👀', ja:`${sc.a.name} と ${sc.b.name} の言い争いを見物した`,
+                    en:`watched ${sc.a.name} and ${sc.b.name} argue`});
+      pushTalkLine(sc.a.name, JA_HUD ? 'いいかげんにしてくれ!' : 'That is enough!');
+      pushTalkLine(sc.b.name, JA_HUD ? 'そっちこそ!' : 'Look who is talking!');
+      if(n>=2){
+        news('crowd', `💢 ${sc.a.name} と ${sc.b.name} が往来で言い争い、野次馬が ${n} 人集まった`,
+             `${sc.a.name} and ${sc.b.name} are arguing in the street - ${n} people stopped to watch`);
+        showCityEvent(Math.floor(sc.cx), Math.floor(sc.cy),
+          JA_HUD ? '往来で言い争い' : 'Argument in the street', 10);
+      }
+    },
+    onMediate(sc, m){
+      const day=gameDay();
+      pushTalkLine(m.name, JA_HUD ? 'まあまあ、二人とも落ち着いて' : 'Come on, you two, calm down');
+      CH.push(m, {day, icon:'🕊', ja:`${sc.a.name} と ${sc.b.name} の言い争いを仲裁した`,
+                  en:`broke up an argument between ${sc.a.name} and ${sc.b.name}`});
+      // 仲裁が入ると遺恨が少し和らぐ (双方向)
+      if(SOCIAL_ON) for(const [p,q] of [[sc.a,sc.b],[sc.b,sc.a]]){
+        const e=p.rel && p.rel[q.aid];
+        if(e && e.g) e.g=Math.max(0, e.g-CROWD_STATE.cfg.mediateEase);
+      }
+    },
+    onFightEnd(){},
+  };
+}
+function crowdTick(dtSec){ if(CROWD_ON) CR.stepTick(CROWD_STATE, crowdCtx(), dtSec); }
+function crowdSecond(){ if(CROWD_ON) CR.stepSecond(CROWD_STATE, crowdCtx()); }
+// 外の都合 (行き先の変更・逮捕) で場面から抜けさせる
+function crowdDetach(a){ if(a.crowd) CR.detach(CROWD_STATE, crowdCtx(), a); }
+
 function stepOneSecond(){
+  crowdSecond();
   stepSocial(1); stepNeeds(1); stepOutings(1); stepPastime(1); stepEvents(1);
   stepPolice(); stepDelivery(); stepTech(); retargetOnNeedChange();
   if(VEC_ON) vecTallyTick();
@@ -19690,6 +19832,7 @@ async function fastRun(){
   }
   fastReport(gameDay(), t0);
   console.log('[JobsJSON] '+JSON.stringify(jobsReport()));
+  console.log('[CrowdJSON] '+JSON.stringify(CROWD_STATE.stats));
   // 掃引 (tools/agglo-sweep.js) が拾う 1 行。**人が読む行とは別に出す** —
   // ログの書式を変えたときに集計側が黙って壊れるのを避けるため。
   const S=spatialStats();

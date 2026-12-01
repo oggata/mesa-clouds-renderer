@@ -211,6 +211,7 @@ const POSE = {
   crouch: 7,   // 腰を屈める
   dance:  8,   // 踊る
   wave:   9,   // 手を振る
+  argue: 10,   // 言い争う (身を乗り出して両腕を振る)
 };
 // GLSL へそのまま流し込む係数。**ここを直せば見た目が変わる** (シェーダは自動生成)。
 const POSE_DEF = {
@@ -223,6 +224,8 @@ const POSE_DEF = {
   crouch: { thigh:-1.05, knee:1.55, shd:-0.55, elb:0.85, lean:0.50, dz:-0.130, yaw:0,    osc:0 },
   dance:  { thigh:0,     knee:0.22, shd:-1.05, elb:1.15, lean:0,    dz:0,      yaw:0.30, osc:1 },
   wave:   { thigh:0,     knee:0.03, shd:-0.25, elb:0.35, lean:0,    dz:0,      yaw:0.08, osc:1 },
+  // server.js のシェーダ (WALK_ANGLES_GLSL) には値を直接書いてある。ここを変えたらそちらも
+  argue:  { thigh:0,     knee:0.08, shd:-0.95, elb:1.25, lean:0.22, dz:0,      yaw:0.15, osc:1 },
 };
 
 const WALK = {

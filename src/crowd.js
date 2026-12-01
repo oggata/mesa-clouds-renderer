@@ -1,0 +1,283 @@
+// crowd.js — 何人かが同じ場所で同じことをする場面 (行列 / 言い争いと野次馬)。
+//
+// 住民の動きはこれまで「ひとりで行き先へ歩く」と「二人で立ち話する」しか無かった。
+// 人気のラーメン屋の前に列ができる、往来の言い争いに人が集まって輪になる、
+// といった**複数人が互いの位置を見て並ぶ動き**をここで持つ。
+//
+// ── このモジュールが持つもの ──
+//   ・店ごとの行列 (誰が何番目か、立ち位置、待ち時間)
+//   ・言い争いの場面 (当事者 2 人 / 野次馬の輪 / 仲裁に入る人)
+//   ・場面に入っている住民の立ち位置への歩き (a.crowd)
+//
+// ── このモジュールが持たないもの ──
+//   ・店の定員を誰が埋めているか (屋内の人数) — server.js が ctx.occupancy で返す
+//   ・入館・解散のあとの行動 — ctx.admit / ctx.release を呼ぶだけ
+//   ・ニュース・カメラ・来歴 — ctx のコールバックへ渡す
+// social.js / world.js と同じく、server.js のグローバルは一切参照しない。
+//
+// ── 歩き方 ──
+// 場面の中の移動は数セルしかないので、経路探索はせず立ち位置へまっすぐ歩く。
+// 通れないセルに踏み込みそうなら、そこで止まる (建物の中へは入らない)。
+// 立ち位置そのものも通れるセルの中からしか選ばない。
+
+'use strict';
+
+const DEFAULTS = Object.freeze({
+  // ── 行列 ──
+  // 席数。ここに書いた業種だけ並ぶ。屋台・弁当屋は持ち帰りなので席が少ない。
+  seats:      { ramen:3, gyudon:4, kiosk:2, bento:2, cafe:4 },
+  queueMax:   7,      // これ以上の列には並ばない (諦めて他を探す)
+  queueGap:   0.55,   // 前の人との間隔 (セル)
+  giveUpSec:  120,    // これだけ待っても進まなければ諦める (人によって ±40%)
+  // ── 言い争い ──
+  fightSec:     12,   // 言い争いの長さ
+  fightMax:     2,    // 同時に起きてよい言い争いの数 (画面が騒がしくなりすぎない)
+  watchR:       6,    // 野次馬が気づく距離 (セル)
+  watchMax:     6,    // 野次馬の最大人数
+  watchP:       0.55, // 気づいた人が見に来る確率 (社交性で上下する)
+  ringR:        1.9,  // 輪の半径 (セル)
+  mediateAfter: 5,    // 始まってから仲裁が入るまで (秒)
+  mediateRel:   0.25, // 当事者とこれだけ親しい野次馬が仲裁に入れる
+  mediateEase:  0.10, // 仲裁で減る恨み
+  // ── 歩き ──
+  stepPerSec:   0.85, // セル/秒 (ふだんの歩きと同じくらい)
+});
+
+function createState(opts){
+  const cfg=Object.assign({}, DEFAULTS, opts||{});
+  if(opts && opts.seats) cfg.seats=Object.assign({}, DEFAULTS.seats, opts.seats);
+  return {
+    cfg,
+    queues: new Map(),       // 店のキー -> {key, st, slots:[[x,y]...], face:[x,y], line:[agent...]}
+    scenes: [],              // 言い争い {a, b, cx, cy, t0, until, watchers:[], mediator}
+    stats: { queued:0, served:0, gaveUp:0, maxLine:0, fights:0, watchers:0, mediated:0 },
+  };
+}
+
+const busy = a => !!a.crowd;
+
+// ── 立ち位置への歩き ────────────────────────────────────────────────────────
+// 毎 tick 呼ぶ。dtSec はその tick の秒数。
+function walkTo(a, ctx, dtSec, cfg){
+  const C=a.crowd; if(!C || C.tx==null) return;
+  const dx=C.tx-a.x, dy=C.ty-a.y, d=Math.hypot(dx,dy);
+  const step=cfg.stepPerSec*dtSec;
+  if(d>0.03){
+    const k=Math.min(1, step/d);
+    const nx=a.x+dx*k, ny=a.y+dy*k;
+    if(ctx.passable(nx, ny)){ a.x=nx; a.y=ny; a.th=Math.atan2(dy, dx); C.moving=true; return; }
+  }
+  C.moving=false;
+  if(C.fx!=null) a.th=Math.atan2(C.fy-a.y, C.fx-a.x);   // 着いたら見るべきほうを向く
+}
+
+// ── 行列 ────────────────────────────────────────────────────────────────────
+// 店の玄関から外へ向かって立ち位置を並べる。通れないところに当たったら左右に折れる。
+//   door … 先頭の立ち位置 (玄関の通れるセルの中の点)、shop … 店のセルの中心
+function makeSlots(ctx, door, shop, n, gap){
+  let dx=door[0]-shop[0], dy=door[1]-shop[1];
+  const L=Math.hypot(dx,dy)||1; dx/=L; dy/=L;
+  const slots=[[door[0], door[1]]];
+  let x=door[0], y=door[1];
+  const turns=[[dx,dy],[-dy,dx],[dy,-dx]];     // まっすぐ / 左 / 右
+  let dir=0;
+  for(let i=1;i<n;i++){
+    let placed=false;
+    for(let t=0;t<turns.length && !placed;t++){
+      const [ux,uy]=turns[(dir+t)%turns.length];
+      const nx=x+ux*gap, ny=y+uy*gap;
+      if(ctx.passable(nx, ny)){ x=nx; y=ny; dir=(dir+t)%turns.length; placed=true; }
+    }
+    if(!placed) break;                          // 行き止まり。そこまでで列は終わり
+    slots.push([x, y]);
+  }
+  return slots;
+}
+
+// 並ぶべきか。席が埋まっていて、列がまだ長すぎなければ true。
+function shouldQueue(S, ctx, st, typeName){
+  const seats=S.cfg.seats[typeName];
+  if(!seats) return false;
+  const q=S.queues.get(ctx.keyOf(st));
+  if(q && q.line.length>=Math.min(S.cfg.queueMax, q.slots.length)) return false;
+  // 列があるなら、席が空いていても後ろに並ぶ (割り込まない)
+  if(q && q.line.length) return true;
+  return ctx.occupancy(st) >= seats;
+}
+
+// a を列の最後尾に付ける。a は玄関に着いたところ (a.x,a.y が先頭の立ち位置になりうる)。
+function joinQueue(S, ctx, a, st){
+  const key=ctx.keyOf(st);
+  let q=S.queues.get(key);
+  const shop=[st.r+0.5*(st.fp||1), st.c+0.5*(st.fp||1)];
+  if(!q){
+    q={ key, st, slots:makeSlots(ctx, [a.x, a.y], shop, S.cfg.queueMax, S.cfg.queueGap),
+        face:shop, line:[], newsAt:0 };
+    S.queues.set(key, q);
+  }
+  const k=q.line.length;
+  if(k>=q.slots.length) return false;
+  const patience=0.6+0.8*ctx.rng();             // 待てる長さは人による (±40%)
+  a.crowd={ kind:'queue', key, t0:ctx.now, giveUpAt:ctx.now+S.cfg.giveUpSec*1000*patience,
+            tx:q.slots[k][0], ty:q.slots[k][1], fx:shop[0], fy:shop[1] };
+  q.line.push(a);
+  S.stats.queued++;
+  if(q.line.length>S.stats.maxLine) S.stats.maxLine=q.line.length;
+  return true;
+}
+
+function leaveQueue(S, a){
+  const C=a.crowd; if(!C || C.kind!=='queue') return;
+  const q=S.queues.get(C.key);
+  if(q){
+    const i=q.line.indexOf(a);
+    if(i>=0) q.line.splice(i,1);
+    // 後ろの人を1つずつ前へ
+    q.line.forEach((b,j)=>{ if(b.crowd){ b.crowd.tx=q.slots[j][0]; b.crowd.ty=q.slots[j][1]; } });
+    if(!q.line.length) S.queues.delete(C.key);
+  }
+  a.crowd=null;
+}
+
+// 1 秒ごと。席が空いたら先頭を入れ、待ちくたびれた人は列を離れる。
+function secondQueues(S, ctx, alive){
+  const cfg=S.cfg;
+  for(const q of [...S.queues.values()]){
+    // 街を出ていった人は列から外す (後ろが詰める)
+    for(const a of [...q.line]) if(!alive.has(a)) leaveQueue(S, a);
+    if(!S.queues.has(q.key)) continue;
+    // 店が閉まった / 消えた → 解散
+    if(!ctx.isOpen(q.st)){
+      for(const a of [...q.line]){ leaveQueue(S, a); ctx.release(a, 'closed'); }
+      continue;
+    }
+    // 席が空いた分だけ先頭から入れる。先頭は立ち位置に着いてから (列の絵を崩さない)
+    const seats=cfg.seats[ctx.typeName(q.st)]||1;
+    while(q.line.length && ctx.occupancy(q.st) < seats){
+      const a=q.line[0];
+      if(a.crowd && a.crowd.moving) break;
+      leaveQueue(S, a);
+      S.stats.served++;
+      ctx.admit(a, q.st);
+    }
+    // 諦める人。後ろのほうほど諦めやすい (先が見えない)
+    for(const a of [...q.line]){
+      if(!a.crowd || ctx.now < a.crowd.giveUpAt) continue;
+      leaveQueue(S, a); S.stats.gaveUp++;
+      ctx.release(a, 'gaveup', q.st);
+    }
+    // 3 人以上の列は街の出来事として知らせる (店ごとに 1 日 1 回まで — 呼ぶ側で間引く)
+    if(q.line.length>=3) ctx.onLine(q.st, q.line.length);
+  }
+}
+
+// ── 言い争い ────────────────────────────────────────────────────────────────
+// a と b がその場で言い争う。近くの暇な人が輪になって見物し、
+// 当事者と親しい人が居れば途中で割って入る。
+function startFight(S, ctx, a, b){
+  const cfg=S.cfg;
+  if(S.scenes.length>=cfg.fightMax || busy(a) || busy(b)) return null;
+  const cx=(a.x+b.x)/2, cy=(a.y+b.y)/2;
+  for(const sc of S.scenes) if(Math.hypot(sc.cx-cx, sc.cy-cy) < cfg.watchR) return null;
+  // 向かい合って 0.9 セル離れて立つ
+  let ux=b.x-a.x, uy=b.y-a.y; const L=Math.hypot(ux,uy)||1; ux/=L; uy/=L;
+  const pa=[cx-ux*0.45, cy-uy*0.45], pb=[cx+ux*0.45, cy+uy*0.45];
+  const sc={ a, b, cx, cy, t0:ctx.now, until:ctx.now+cfg.fightSec*1000, watchers:[], mediator:null };
+  a.crowd={ kind:'fight', sc, tx:ctx.passable(...pa)?pa[0]:a.x, ty:ctx.passable(...pa)?pa[1]:a.y, fx:b.x, fy:b.y };
+  b.crowd={ kind:'fight', sc, tx:ctx.passable(...pb)?pb[0]:b.x, ty:ctx.passable(...pb)?pb[1]:b.y, fx:a.x, fy:a.y };
+  S.scenes.push(sc); S.stats.fights++;
+  // 野次馬。近い順に、気づいた人が確率で来る。輪の立ち位置は当事者の脇を空けて並べる
+  const near=ctx.nearby(cx, cy, cfg.watchR)
+    .filter(w=>w!==a && w!==b && ctx.canWatch(w))
+    .sort((p,q)=>Math.hypot(p.x-cx,p.y-cy)-Math.hypot(q.x-cx,q.y-cy) || (p.aid<q.aid?-1:1));
+  const base=Math.atan2(uy, ux)+Math.PI/2;     // 当事者を結ぶ線と直角の方向から埋める
+  for(const w of near){
+    if(sc.watchers.length>=cfg.watchMax) break;
+    const p=cfg.watchP*(0.5+ctx.curiosity(w));
+    if(ctx.rng()>=p) continue;
+    // 両側に交互に置く: 直角方向 ±、少しずつ回す
+    const i=sc.watchers.length;
+    const side=(i%2===0)?0:Math.PI, spread=(Math.floor(i/2))*0.55*((i%4<2)?1:-1);
+    let spot=null;
+    for(let t=0;t<6 && !spot;t++){
+      const ang=base+side+spread+t*0.35*(t%2?1:-1);
+      const x=cx+Math.cos(ang)*cfg.ringR, y=cy+Math.sin(ang)*cfg.ringR;
+      if(ctx.passable(x, y)) spot=[x,y];
+    }
+    if(!spot) continue;
+    w.crowd={ kind:'watch', sc, tx:spot[0], ty:spot[1], fx:cx, fy:cy };
+    sc.watchers.push(w); S.stats.watchers++;
+  }
+  ctx.onFight(sc);
+  return sc;
+}
+
+function endFight(S, ctx, sc, how){
+  const i=S.scenes.indexOf(sc); if(i>=0) S.scenes.splice(i,1);
+  for(const p of [sc.a, sc.b, ...sc.watchers, sc.mediator].filter(Boolean)){
+    if(p.crowd && p.crowd.sc===sc){ p.crowd=null; ctx.release(p, how); }
+  }
+  ctx.onFightEnd(sc, how);
+}
+
+function secondScenes(S, ctx, alive){
+  const cfg=S.cfg;
+  for(const sc of [...S.scenes]){
+    if(!alive.has(sc.a) || !alive.has(sc.b)){ endFight(S, ctx, sc, 'broken'); continue; }
+    sc.watchers=sc.watchers.filter(w=>alive.has(w));
+    // 当事者がどこかへ連れ出された (逮捕など) → 終わり
+    if(!sc.a.crowd || !sc.b.crowd){ endFight(S, ctx, sc, 'broken'); continue; }
+    // 仲裁: 当事者のどちらかと親しい野次馬が、間に割って入る
+    if(!sc.mediator && ctx.now-sc.t0 >= cfg.mediateAfter*1000){
+      let best=null, bs=cfg.mediateRel;
+      for(const w of sc.watchers){
+        const r=Math.max(ctx.relOf(w, sc.a), ctx.relOf(w, sc.b));
+        if(r>bs){ bs=r; best=w; }
+      }
+      if(best){
+        sc.mediator=best;
+        sc.watchers.splice(sc.watchers.indexOf(best),1);
+        best.crowd={ kind:'mediate', sc, tx:sc.cx, ty:sc.cy, fx:sc.a.x, fy:sc.a.y };
+        // 当事者は仲裁人のほうを向き、少し下がる
+        for(const [p,q] of [[sc.a,sc.b],[sc.b,sc.a]]){
+          const dx=p.x-sc.cx, dy=p.y-sc.cy, L=Math.hypot(dx,dy)||1;
+          const x=sc.cx+dx/L*0.8, y=sc.cy+dy/L*0.8;
+          if(ctx.passable(x,y)){ p.crowd.tx=x; p.crowd.ty=y; }
+          p.crowd.fx=sc.cx; p.crowd.fy=sc.cy;
+        }
+        // 仲裁が入ると早めに収まる
+        sc.until=Math.min(sc.until, ctx.now+4000);
+        ctx.onMediate(sc, best);
+      }
+    }
+    if(ctx.now>=sc.until) endFight(S, ctx, sc, sc.mediator?'mediated':'done');
+  }
+}
+
+// ── 毎 tick / 毎秒 ───────────────────────────────────────────────────────────
+function stepTick(S, ctx, dtSec){
+  for(const a of ctx.agents) if(a.crowd) walkTo(a, ctx, dtSec, S.cfg);
+}
+function stepSecond(S, ctx){
+  const alive=new Set(ctx.agents);
+  secondQueues(S, ctx, alive);
+  secondScenes(S, ctx, alive);
+}
+
+// 住民を場面から外す (逮捕・転出・強制的な行き先変更など、外の都合で抜けるとき)。
+//   呼ぶ側が直後に行動を決め直すので、ここでは ctx.release を呼ばない。
+function detach(S, ctx, a){
+  const C=a.crowd; if(!C) return;
+  if(C.kind==='queue'){ leaveQueue(S, a); return; }
+  const sc=C.sc; a.crowd=null;
+  if(!sc) return;
+  if(a===sc.a || a===sc.b){ endFight(S, ctx, sc, 'broken'); return; }
+  const i=sc.watchers.indexOf(a); if(i>=0) sc.watchers.splice(i,1);
+  if(sc.mediator===a) sc.mediator=null;
+}
+
+module.exports = {
+  DEFAULTS, createState, busy,
+  shouldQueue, joinQueue, leaveQueue, startFight, endFight, detach,
+  stepTick, stepSecond, makeSlots,
+};
