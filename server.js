@@ -3368,6 +3368,118 @@ function updateMinimap(now){
   refreshMinimap(a).catch(e=>console.warn('[HUD]',e.message)).finally(()=>{mmBusy=false;});
 }
 
+// ── 頭の中 (ミニマップの左、MOVE_MODE=wm のときだけ) ──────────────────────────
+//   世界モデルモードの住民は、WM_LOOK tick に 1 回だけ目で見て、間は世界モデルで潜在を進めている。
+//   その「本物の目線」と「頭の中の潜在を絵に戻したもの」を 2 枚並べて出す。
+//     ・本物の目線 … bcImgOf (方策が見るのと同じ 64×64 のレイキャスタ)。描画 1 回
+//     ・頭の中     … a._wmZ を data/wm_decoder.onnx (見るためだけの復元器) に通した絵。推論 1 回
+//   下に「目で見た / 見ていない (あと N tick) / 屋内」。屋内では潜在を捨てているので頭の中は出さない。
+//   対象はカメラが追っている住民。手元のビューア (client.html) では、カーソルの当たった人に替わる (mindPickAt)。
+//   MIND=0 で消える。復元器が無ければ出さない。
+const MIND_ON = process.env.MIND !== '0';
+const MIND_MS = Math.max(60, envNum('MIND_MS', 140));           // 作り直す最短の間隔 (1 tick = 150ms)
+const MIND_PAD = _hs(5), MIND_T = MINIMAP_SIZE - MIND_PAD*2;      // 1 枚の一辺 = ミニマップの地図と同じ
+const MIND_W = MIND_T*2 + MIND_PAD*3, MIND_H = MM_H;
+let hudMind=null, mindBusy=false, mindAt=0, mindSig='', mindPick=null, wmDec=null;
+
+// 手元のビューアのカーソル (フレーム上の 0〜1 の位置)。近くに映っている住民を 2.5 秒だけ対象にする。
+//   カメラは動かさない (頭の中の板だけが替わる)。nx=null でカーソルが外れた → カメラの対象に戻す。
+function mindPickAt(nx, ny){
+  if(nx==null || !isFinite(nx) || !isFinite(ny)){ mindPick=null; return; }
+  const px=nx*WIDTH, py=ny*HEIGHT, R=Math.max(14, _hs(30));
+  let best=-1, bd=R*R;
+  const v=new THREE.Vector3();
+  for(let i=0;i<agents.length;i++){
+    const a=agents[i], m=agentMeshes[i];
+    if(!a || MW.isIndoors(a) || (m && (m.visible===false || m.userData.onScreen===false))) continue;
+    if(m) v.set(m.position.x, m.position.y, (m.position.z||0)+0.5);
+    else  v.set(a.y*CELL+CELL*.5, a.x*CELL+CELL*.5, 0.5);
+    v.project(mainCam);
+    if(v.z>1 || v.z<-1) continue;                                   // カメラの後ろ / 遠すぎる
+    const sx=(v.x+1)/2*WIDTH, sy=(1-v.y)/2*HEIGHT, d=(sx-px)**2+(sy-py)**2;
+    if(d<bd){ bd=d; best=i; }
+  }
+  mindPick = best>=0 ? {aid:agents[best].aid, until:Date.now()+2500} : null;
+}
+function mindTarget(){
+  if(!MIND_ON || MOVE_MODE!=='wm' || !wmDec || !hudScene) return null;
+  if(mindPick){
+    if(Date.now()<mindPick.until){ const a=agents.find(o=>o.aid===mindPick.aid); if(a) return a; }
+    mindPick=null;
+  }
+  if(camEventCur || camTargetIdx===0) return null;
+  return agents[camTargetIdx-1] || null;
+}
+const _mindPng = async (rgb, T) => 'data:image/png;base64,' + (await sharp(Buffer.from(rgb.buffer, rgb.byteOffset, rgb.length),
+  {raw:{width:64, height:64, channels:3}}).resize(T, T, {kernel:'nearest'}).png().toBuffer()).toString('base64');
+async function refreshMind(a){
+  const pad=MIND_PAD, T=MIND_T;
+  const inside = MW.isIndoors(a) || !!a.atDoor;
+  const z = inside ? null : a._wmZ;
+  const since = (z && a._wmLookT!=null) ? stepCount-a._wmLookT : null;
+  const nextIn = WM_LOOK - ((wmNum(a)+stepCount)%WM_LOOK);       // 次に見る番まで (1..WM_LOOK)
+  let real='', mind='';
+  if(!inside){
+    real=await _mindPng(bcImgOf(a), T);
+    if(z){
+      const out=(await wmDec.run({z:new ort.Tensor('float32', Float32Array.from(z), [1, z.length])})).image.data, HW=64*64;
+      const rgb=new Uint8Array(HW*3);
+      for(let p=0;p<HW;p++){ rgb[p*3]=_bcQ(out[p]); rgb[p*3+1]=_bcQ(out[HW+p]); rgb[p*3+2]=_bcQ(out[2*HW+p]); }
+      mind=await _mindPng(rgb, T);
+    }
+  }
+  const looked = since!=null && since<=1;                          // 見た tick は 0.15 秒しかないので 2 tick ぶん光らせる
+  const blue='#3987e5', green='#30e070';
+  const st = inside ? (JA_HUD?'屋内 (記憶は捨てた)':'indoors (memory dropped)')
+           : !z ? (JA_HUD?'まだ見ていない':'not looked yet')
+           : looked ? (JA_HUD?'目で見た':'looked')
+           : (JA_HUD?`見ていない あと${nextIn} tick`:`imagining, look in ${nextIn}`);
+  const stCol = inside ? '#9fb3ad' : looked ? green : '#9fd8c8';
+  const name = mindPick && mindPick.aid===a.aid && (camTargetIdx===0 || agents[camTargetIdx-1]!==a) ? `${a.name} ` : '';
+  const tile=(x, href, label, border)=>
+      `<rect x="${x}" y="${pad}" width="${T}" height="${T}" rx="${_hs(3)}" fill="#0b1418"/>`
+    + (href ? `<image x="${x}" y="${pad}" width="${T}" height="${T}" href="${href}" preserveAspectRatio="none"/>`
+            : `<text x="${x+T/2}" y="${pad+T/2+_hs(4)}" font-size="${_hs(10)}" fill="#6f8a83" text-anchor="middle" font-family="${HUD_FACE_T}">${JA_HUD?'—':'-'}</text>`)
+    + (border ? `<rect x="${x+0.75}" y="${pad+0.75}" width="${T-1.5}" height="${T-1.5}" rx="${_hs(3)}" fill="none" stroke="${border}" stroke-width="${_hs(2)}"/>` : '')
+    + `<text x="${x+_hs(4)}" y="${pad+T-_hs(4)}" font-size="${_hs(9)}" fill="#ffffff" stroke="#050b10" stroke-width="${_hs(2.4)}" paint-order="stroke"`
+    + ` font-family="${HUD_FACE_T}">${_esc(label)}</text>`;
+  const {tex}=await svgTexture(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${MIND_W}" height="${MIND_H}">`
+    +`<rect width="${MIND_W}" height="${MIND_H}" rx="${_hs(6)}" fill="#050b10" fill-opacity="0.72"/>`
+    +tile(pad, real, JA_HUD?'目線':'eyes', looked ? green : null)
+    +tile(pad*2+T, mind, JA_HUD?'頭の中':'mind', inside||!z ? null : looked ? green : blue)
+    +`<circle cx="${pad+_hs(4)}" cy="${pad+T+_hs(10)}" r="${_hs(3.5)}" fill="${stCol}"/>`
+    +`<text x="${pad+_hs(12)}" y="${pad+T+_hs(14)}" font-size="${_hs(11)}" fill="${stCol}" font-family="${HUD_FACE_T}">`
+    +`${_esc(hudFit(name+st, MIND_W-pad*2-_hs(14), _hs(11)))}</text>`
+    +`<text x="${pad+_hs(12)}" y="${pad+T+_hs(27)}" font-size="${_hs(9)}" fill="#7f9c95" font-family="${HUD_FACE_T}">`
+    +`${_esc(hudFit(JA_HUD?`${WM_LOOK} tick に 1 回だけ目で見る`:`eyes open 1 tick in ${WM_LOOK}`, MIND_W-pad*2-_hs(14), _hs(9)))}</text>`
+    +`</svg>`);
+  if(hudMind){ hudScene.remove(hudMind); hudMind.material.map.dispose(); hudMind.material.dispose(); hudMind.geometry.dispose(); }
+  hudMind=hudPlane(MIND_W, MIND_H, tex);
+  hudScene.add(hudMind);
+  placeMind();
+}
+// ミニマップの左に並べる (ミニマップが無いときはその場所)。実験の札とは重なるので、札の間は隠す
+function placeMind(){
+  if(!hudMind) return;
+  const right = WIDTH/2-12 - (hudMini ? MM_W+8 : 0);
+  hudMind.position.set(right-MIND_W/2, -HEIGHT/2+HUD_TICKER_H+6+MIND_H/2+10, 1);
+  hudMind.visible = !hudExp;
+}
+function updateMind(now){
+  const a=mindTarget();
+  if(!a){
+    if(hudMind){ hudScene.remove(hudMind); hudMind.material.map.dispose(); hudMind.material.dispose(); hudMind.geometry.dispose(); hudMind=null; }
+    mindSig=''; return;
+  }
+  placeMind();
+  if(mindBusy || now-mindAt<MIND_MS) return;
+  const sig=[a.aid, stepCount, MW.isIndoors(a)?1:0, a.atDoor?1:0, mindPick?mindPick.aid:''].join('|');
+  if(sig===mindSig && hudMind) return;
+  mindSig=sig; mindBusy=true; mindAt=now;
+  refreshMind(a).catch(e=>console.warn('[HUD] mind:', e.message)).finally(()=>{mindBusy=false;});
+}
+
 // ── 実験の場面 (画面下の中央) ──────────────────────────────────────────────
 //   研究は右下のカードに 1 行増えるだけで、画のどこで何が起きているのか分からなかった。
 //   実験が始まるとカメラが研究者に寄る (showCityEvent) ので、その間だけ
@@ -3529,6 +3641,7 @@ function updateHud(dt){
   updateTechCard(now);
   updateMinimap(now);
   updateExpScene(now);
+  updateMind(now);
   // 研究カードは右下でミニマップと重なるので、ミニマップが出ている間はその上に積む
   if(hudTech){
     const h=hudTech.geometry.parameters.height;
@@ -15901,7 +16014,22 @@ const WM_PRED   = process.env.WM_PRED !== '0';
 const WM_RECORD = process.env.WM_RECORD === '1' && MOVE_MODE==='wm';
 const WM_DIR    = process.env.WM_DIR ? path.resolve(process.env.WM_DIR) : path.join(__dirname, 'data', 'wm');
 let wmEye=null, wmHead=null, wmNet=null, wmZDim=0, wmRec=null;
-const _wmStat={looks:0, preds:0, stale:0, heads:0, tEye:0, tHead:0, tPred:0, tObs:0, tAux:0, tImg:0};
+const _wmStat={looks:0, preds:0, stale:0, heads:0, tEye:0, tHead:0, tPred:0, tObs:0, tAux:0, tImg:0, walkHead:0, walkPursuit:0, tStep:0, steps:0};
+// 配信中 (早送りでないとき) は WM_REPORT_TICKS tick ごとに、直近の区間の数を 1 行出す (既定 400 tick = 1 分)。
+//   早送りは最後の [WmJSON] (wmReport) で通しの数を出すので、こちらは出さない。
+const WM_REPORT_TICKS = Math.max(0, Math.round(envNum('WM_REPORT_TICKS', 400)));
+let _wmLast=null; const _wmT0=Date.now();
+function wmLiveReport(){
+  if(MOVE_MODE!=='wm' || !wmEye || !WM_REPORT_TICKS || process.env.SIM_FAST==='1' || stepCount%WM_REPORT_TICKS) return;
+  const s=_wmStat, p=_wmLast||{}, d=k=>s[k]-(p[k]||0), r=v=>Math.round(v*10)/10;
+  const steps=d('steps'), walk=d('walkHead')+d('walkPursuit');
+  const outdoors=agents.filter(a=>!a.atDoor && !MW.isIndoors(a)).length;
+  console.log(`[WM] 直近 ${steps} tick: 住民 ${agents.length} 人 (いま外 ${outdoors} 人) | 外を歩いた延べ ${walk} 人のうち頭で歩いた ${r(100*d('walkHead')/Math.max(1,walk))}%`
+    + ` | 目で見た ${r(100*d('looks')/Math.max(1,d('heads')))}% ・ 世界モデルで補った ${r(100*d('preds')/Math.max(1,d('heads')))}%`
+    + ` | 実時間 ${r((Date.now()-(p.wall||_wmT0))/1000)} 秒 (tick どおりなら ${r(steps*TICK/1000)} 秒)`
+    + ` | 1 tick 平均 ${r(d('tStep')/Math.max(1,steps))}ms (観測 ${r(d('tObs')/Math.max(1,steps))} 目 ${r(d('tEye')/Math.max(1,steps))} 予測 ${r(d('tPred')/Math.max(1,steps))} 頭 ${r(d('tHead')/Math.max(1,steps))}) / 予算 ${TICK}ms`);
+  _wmLast={...s, wall:Date.now()};
+}
 async function loadWm(mp){
   const eyeP=mp.replace(/bc_policy\.onnx$/, 'bc_eye.onnx'), headP=mp.replace(/bc_policy\.onnx$/, 'bc_head.onnx');
   if(!fs.existsSync(eyeP) || !fs.existsSync(headP)){
@@ -15917,6 +16045,9 @@ async function loadWm(mp){
     wmNet=await ort.InferenceSession.create(wp, ORT_OPTS);
     console.log(`[WM] ${path.basename(wp)} OK  in=${wmNet.inputNames.join(',')}`);
   }else if(WM_PRED) console.warn(`[WM] ${path.basename(wp)} が無い → 見ていない間は古い潜在のまま (WM_PRED=0 と同じ)`);
+  // 頭の中を画面に出すための復元器 (見るためだけ。歩き方には使わない)
+  const dp=path.join(__dirname,'data','wm_decoder.onnx');
+  if(MIND_ON && HUD_ON && fs.existsSync(dp)){ wmDec=await ort.InferenceSession.create(dp, ORT_OPTS); console.log('[WM] 頭の中の表示: wm_decoder.onnx OK'); }
   console.log(`[WM] 目=${path.basename(eyeP)} 頭=${path.basename(headP)} 潜在=${wmZDim} 次元  見る間隔=${WM_LOOK} tick  補完=${wmNet?'世界モデル':'古い潜在'}`);
   if(WM_RECORD){
     if(WM_LOOK!==1) console.warn('[WM] WM_RECORD は正解の潜在が要るので WM_LOOK=1 で回すこと (今は見ていない tick を飛ばして書く)');
@@ -15924,8 +16055,13 @@ async function loadWm(mp){
     const seed=+(process.env.SIM_SEED||CITY_SEED||0);
     const f=path.join(WM_DIR, `wm_s${seed}_${Date.now().toString(36)}.f32`);
     wmRec={fd:fs.openSync(f,'w'), file:f, rows:0, cols:5+bcAuxDim()+wmZDim, max:Math.round(envNum('WM_MAX', 2e6))};
+    // WM_RECORD_IMG=N … 通し番号が N の倍数の住民だけを撮り、目線の絵 (H×W×3 の uint8) も .u8 に行の順で書く
+    //   (潜在を絵に戻す復元器の学習と、世界モデルの想像を絵で見る図のため。全員ぶんの絵は 1 日 10GB を超える)
+    const imgEvery=Math.round(envNum('WM_RECORD_IMG', 0));
+    if(imgEvery>0){ wmRec.imgEvery=imgEvery; wmRec.imgFd=fs.openSync(f.replace(/\.f32$/,'.u8'),'w'); }
     fs.writeFileSync(f.replace(/\.f32$/,'.json'), JSON.stringify({cols:wmRec.cols, layout:['aid','tick','x','y','th',`aux${bcAuxDim()}`,`z${wmZDim}`],
-      aux_dim:bcAuxDim(), z_dim:wmZDim, seed, pop:NUM_AGENTS, look:WM_LOOK, policy:path.basename(mp)}, null, 1));
+      aux_dim:bcAuxDim(), z_dim:wmZDim, seed, pop:NUM_AGENTS, look:WM_LOOK, policy:path.basename(mp),
+      ...(imgEvery>0 ? {img_every:imgEvery, img:[bcCfg.h, bcCfg.w, 3]} : {})}, null, 1));
     console.log(`[WM] 記録 → ${f}`);
   }
 }
@@ -15964,7 +16100,7 @@ async function wmPrefetch(){
       for(let n=0;n<N;n++){ const g=look[n].img, o=n*3*HW;
         for(let p=0;p<HW;p++){ im[o+p]=g[p*3]/255; im[o+HW+p]=g[p*3+1]/255; im[o+2*HW+p]=g[p*3+2]/255; } }
       const z=(await wmEye.run({image:new ort.Tensor('float32', im, [N,3,H,W])})).feat.data;
-      for(let n=0;n<N;n++) look[n].a._wmZ=z.slice(n*Z,(n+1)*Z);
+      for(let n=0;n<N;n++){ look[n].a._wmZ=z.slice(n*Z,(n+1)*Z); look[n].a._wmLookT=stepCount; }
       _wmStat.looks+=N;
     }
     const t2=process.hrtime.bigint(); _wmStat.tEye+=Number(t2-t1)/1e6;
@@ -15987,10 +16123,12 @@ async function wmPrefetch(){
     bcApplyOut(out, all.map(e=>e.a), all.map(e=>e.aux));
     _wmStat.heads+=N; _wmStat.tHead+=Number(process.hrtime.bigint()-t3)/1e6;
     if(wmRec && wmRec.rows<wmRec.max){
-      const row=new Float32Array(wmRec.cols*look.length); let k=0;
-      for(const e of look){ const a=e.a;
-        row.set([wmNum(a), stepCount, a.x, a.y, a.th], k); row.set(e.aux, k+5); row.set(a._wmZ, k+5+A); k+=wmRec.cols; }
-      fs.writeSync(wmRec.fd, Buffer.from(row.buffer, 0, k*4)); wmRec.rows+=look.length;
+      const rec = wmRec.imgFd!=null ? look.filter(e=>wmNum(e.a)%wmRec.imgEvery===0) : look;
+      const row=new Float32Array(wmRec.cols*rec.length); let k=0;
+      for(const e of rec){ const a=e.a;
+        row.set([wmNum(a), stepCount, a.x, a.y, a.th], k); row.set(e.aux, k+5); row.set(a._wmZ, k+5+A); k+=wmRec.cols;
+        if(wmRec.imgFd!=null) fs.writeSync(wmRec.imgFd, Buffer.from(e.img.buffer, e.img.byteOffset, H*W*3)); }
+      fs.writeSync(wmRec.fd, Buffer.from(row.buffer, 0, k*4)); wmRec.rows+=rec.length;
     }
     for(const e of all){ e.a._wmT=stepCount; e.a._wmPose=[e.a.x, e.a.y, e.a.th]; }
   }catch(e){
@@ -16195,6 +16333,8 @@ async function stepAll(){
     // 推論失敗・tick の途中で外に出た人) は pursuit で歩かせる (policy の未配備と同じ扱い)。
     const bcOut = BC_WALK ? _bcActs.get(a) : undefined;
     const usePursuit = MOVE_MODE==='pursuit' || (BC_WALK ? !bcOut : !hasUsablePolicy(a));
+    // 世界モデルモード: 外を歩く人のうち、頭の答えで歩いた人と pursuit に戻った人を数える (配信中の [WM] 報告用)
+    if(MOVE_MODE==='wm' && !a.atDoor && !MW.isIndoors(a)){ if(bcOut) _wmStat.walkHead++; else _wmStat.walkPursuit++; }
     // bc は pursuit を毎 tick 真似たものなので、歩幅も pursuit と同じ刻み・同じ個人差にする
     if(usePursuit || bcOut){   // 毎tick再計算なので大きめステップで機敏に (policyの÷INFER_EVERYは不要)
       const sub=PURSUIT_SUB;
@@ -20607,13 +20747,17 @@ tick(); setInterval(tick, ${ms});
 
 const wss=new WebSocket.Server({server:httpServer});
 
-wss.on('connection',ws=>{
+// 手元 (同じマシン) からの接続か。カーソルで頭の中の対象を替える 'pick' は、配信の画面にも映るので手元だけ受ける
+const _isLocal = req => /^(::1|127\.|::ffff:127\.)/.test((req && req.socket && req.socket.remoteAddress) || '');
+wss.on('connection',(ws,req)=>{
   clients.add(ws);
+  const local=_isLocal(req) || process.env.MIND_PICK==='1';
   console.log(`[WS] client joined total=${clients.size}`);
   ws.on('message',data=>{
     try{
       const msg=JSON.parse(data);
       if(msg.type==='command') handleCommand(msg);
+      else if(msg.type==='pick' && local) mindPickAt(msg.x, msg.y);
     }catch(e){}
   });
   ws.on('close',()=>{clients.delete(ws);console.log(`[WS] client left total=${clients.size}`);});
@@ -21320,7 +21464,12 @@ async function simLoop(){
   _simTicks++;                      // ゲーム内時計はこれで進む
   const _ts=PERF_LOG?Date.now():0;
   try{
-    for(let s=0;s<speedMul;s++) await stepAll();
+    for(let s=0;s<speedMul;s++){
+      const tw=process.hrtime.bigint();
+      await stepAll();
+      _wmStat.tStep+=Number(process.hrtime.bigint()-tw)/1e6; _wmStat.steps++;
+      wmLiveReport();
+    }
     // 描画とシミュレーションのどちらが重いのかを切り分けるため、
     // 1 tick に掛かった時間も Perf ログへ出す (TICK=150ms を超えたら詰まっている)。
     if(PERF_LOG){ _perf.sim+=Date.now()-_ts; _perf.simN++; }
