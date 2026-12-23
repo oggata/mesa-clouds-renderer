@@ -360,6 +360,10 @@ const SK = require('./src/skeleton.js');
 const CR = require('./src/crowd.js');
 const CHARMESH = require('./src/charmesh.js');   // 型紙 → three のジオメトリ (プレビューと共用)
 const CARMESH = require('./src/carmesh.js');     // 車の型紙 (tools/preview-car.js と共用)
+const HOUSE = require('./src/house.js');         // 一戸建ての型紙 (tools/preview-house.js と共用)
+const BLDG_REAL_KIT = require('./src/building.js');     // 店・ビル・公共施設の実寸の型紙 (BLDG_REAL=0 で従来の建物)
+const BLDG_ATLAS = require('./src/bldgatlas.js');
+const STREETLOOK = require('./src/streetlook.js');       // 車道のアスファルトと街の木
 // 車の出入口・経路・走行。住民 (ONNX 推論・欲求・屋内状態) とは別系統にする。
 // three にも server.js にも依存しない計算なので単体で検証できる。
 const TR = require('./src/traffic.js');
@@ -1610,7 +1614,9 @@ async function buildNightMask(filePath, fullPath, data, info){
 //   地面は寝た面なので、ミップマップが無いと遠景がちらちらする。
 const GROUND_TEX  = process.env.GROUND_TEX !== '0';
 const GRASS_TEX   = process.env.GRASS_TEX   || './textures/base/grass_256.jpg';
-const ASPHALT_TEX = process.env.ASPHALT_TEX || './textures/base/asphalt_256.jpg';
+// 車道の下地。既定は起動時に作るアスファルト (src/streetlook.js)。画像を使うときだけパスを指定する。
+// ./textures/base/asphalt_256.jpg は名前と違って**石畳**の写真 (以前の見た目はこれ)。
+const ASPHALT_TEX = process.env.ASPHALT_TEX || '';
 const VACANT_TEX  = process.env.VACANT_TEX  || './textures/base/other_256.jpg';
 // 路面標示のオートタイル・アトラス (node tools/make-road-atlas.js で作る)。
 // 下地のアスファルトの**上に重ねる**レイヤーで、車道の内側は透明になっている。
@@ -1675,14 +1681,28 @@ async function loadGroundTexture(key, filePath){
   }
 }
 
+// 手続きで作るアスファルト。1 枚で 2 セル四方を覆い、くり返しを目立たなくする。
+function makeAsphaltTexture(){
+  if(!GROUND_TEX) return;
+  const N=1024, a=STREETLOOK.asphalt(N, DIM.toM(GROUND_TILE*2));
+  const tex=new THREE.DataTexture(a.data, N, N, THREE.RGBAFormat);
+  tex.wrapS=tex.wrapT=THREE.RepeatWrapping; tex.repeat.set(0.5,0.5);
+  tex.magFilter=THREE.LinearFilter; tex.minFilter=THREE.LinearMipmapLinearFilter; tex.generateMipmaps=true;
+  tex.needsUpdate=true; tex.userData={shared:true, asphalt:true};
+  groundTex.road=tex;
+  console.log(`[Ground] アスファルトを生成 (${N}x${N})`);
+}
+
 async function preloadTextures() {
   await Promise.all([
     // textureFile を持たない種類 (公園・グラウンド) は読み込み対象から外す
     ...BLDG_TYPES.filter(bt=>bt.textureFile).map(bt => loadTextureFile(bt.textureFile)),
     loadGroundTexture('grass', GRASS_TEX),
-    loadGroundTexture('road',  ASPHALT_TEX),
+    ASPHALT_TEX ? loadGroundTexture('road', ASPHALT_TEX) : makeAsphaltTexture(),
     loadGroundTexture('vacant', VACANT_TEX),
     loadFloorTexture(),                       // 観測の床キャスト用 (アトラスを縮小)
+    loadHouseTextures(),                      // 実寸の一戸建て (既定。HOUSE_REAL=0 で従来)
+    loadRealTextures(),                       // 実寸の店・ビル (既定。BLDG_REAL=0 で従来)
     // アトラスも同じ読み込み経路に乗せる (RGBA・2の冪チェック・ミップマップ)。
     ROAD_MARKS ? loadGroundTexture('roadmark', ROAD_ATLAS) : null,
   ]);
@@ -1999,6 +2019,7 @@ function buildScene(map){
   occluders = {};
   boxGeoByH = {};
   structGeoCache = {};
+  houseGeoCache = {}; realGeoCache = {};
   litStructs.clear();          // 前のシーンのメッシュを夜の点灯リストに残さない
   // 建物バッチも旧シーンのメッシュを指しているので捨てる (次フレームで作り直す)
   bldgBatches.clear(); _batchOf.clear(); _batchDirty=new Set(); _batchAllDirty=true;
@@ -5748,6 +5769,111 @@ function stepBldgLights(d){
   }
 }
 
+// ── 実寸の一戸建て (HOUSE_REAL) ─────────────────────────────────────────────
+// 従来の住宅は高さ 13.5m・玄関ドア 3.1m 相当で、1.70m の住民に対して大きすぎた。
+// src/house.js が m で組んだ家 (棟まで約 7.6m・ドア 2.1m) に差し替える。1 マスは敷地で、
+// 家のほかに駐車スペース・前庭・塀が入る。
+//   ★ 見た目だけ。**BLDG_TYPES の height と textureFile は変えない** — あちらは住民の目
+//     (レイキャスタ) と、街の段階ごとに建てられる高さの条件にも使われている。
+// 既定で全業種が実寸。BLDG_REAL=0 で全部 (住宅も) 従来の建物に戻る。HOUSE_REAL=0/1 は住宅だけを個別に上書きする。
+const BLDG_REAL  = process.env.BLDG_REAL !== '0';
+const HOUSE_REAL = process.env.HOUSE_REAL ? process.env.HOUSE_REAL === '1' : BLDG_REAL;
+const HOUSE_TI   = BLDG_TYPES.findIndex(b=>b.name==='house');
+let houseTex=null, houseTexNight=null, houseGeoCache={};
+function isNewHouse(st){
+  return HOUSE_REAL && !!houseTex && !!st && st.typeIdx===HOUSE_TI && st.fp===1 && st.state!=='construction';
+}
+// SVG を絵に焼いてテクスチャにする。画像ファイルは持たず、起動時に作る。
+async function bakeSvgTexture(svg){
+  const {data,info}=await sharp(Buffer.from(svg)).ensureAlpha().raw().toBuffer({resolveWithObject:true});
+  const t=new THREE.DataTexture(new Uint8Array(data), info.width, info.height, THREE.RGBAFormat);
+  t.magFilter=THREE.LinearFilter; t.minFilter=THREE.LinearMipmapLinearFilter;   // 遠くの板目がちらつかない
+  t.generateMipmaps=true; t.flipY=true; t.needsUpdate=true; t.userData={shared:true};
+  return t;
+}
+async function loadHouseTextures(){
+  if(!HOUSE_REAL) return;
+  if(!sharp){ console.warn('[House] sharp が無い → 従来の住宅で描画します'); return; }
+  try{
+    const [day,night]=await Promise.all([bakeSvgTexture(HOUSE.atlasSvg(false)), bakeSvgTexture(HOUSE.atlasSvg(true))]);
+    houseTexNight=night; houseTex=day;
+    console.log(`[House] 実寸の一戸建てを使います (棟まで約 ${HOUSE.HEIGHT}m / ドア ${HOUSE.DOOR_H}m)`);
+  }catch(e){ console.warn('[House] 壁の絵を作れませんでした:', e.message, '→ 従来の住宅で描画します'); }
+}
+
+// ── 実寸の店・ビル・公共施設 (BLDG_REAL) ──────────────────────────────────
+// 住宅と同じ考え方を全業種へ広げたもの。形は src/building.js、絵は src/bldgatlas.js の 1 枚を共有する。
+let realTex=null, realTexNight=null, realGeoCache={};
+function realNameOf(st){
+  if(!BLDG_REAL || !realTex || !st || st.state==='construction') return null;
+  const bt=BLDG_TYPES[st.typeIdx%BLDG_TYPES.length];
+  return bt && !bt.open && BLDG_REAL_KIT.has(bt.name, st.fp) ? bt.name : null;
+}
+// 敷地ごと実寸で組んだ建物か (通りへ寄せない / 隙間に木を足さない / 小物を縮める)
+const isRealLot = st => isNewHouse(st) || !!realNameOf(st);
+async function loadRealTextures(){
+  if(!BLDG_REAL) return;
+  if(!sharp){ console.warn('[Building] sharp が無い → 従来の建物で描画します'); return; }
+  try{
+    const opt={ja:JA_HUD, font:HUD_JA_FACE};                  // 日本語が描けないときは英語の看板
+    const [day,night]=await Promise.all([bakeSvgTexture(BLDG_ATLAS.atlasSvg(false,opt)), bakeSvgTexture(BLDG_ATLAS.atlasSvg(true,opt))]);
+    realTexNight=night; realTex=day;
+    console.log(`[Building] 実寸の建物を使います (${Object.keys(BLDG_REAL_KIT.TYPES).length} 業種 / 看板 ${JA_HUD?'日本語':'英語'})`);
+  }catch(e){ console.warn('[Building] 壁の絵を作れませんでした:', e.message, '→ 従来の建物で描画します'); }
+}
+const realVariant = (st,name) => BLDG_REAL_KIT.variant(name, ((st.r*2654435761) ^ (st.c*40503))>>>0);
+function buildRealGeo(st, facing){
+  const V=realVariant(st, realNameOf(st)), key=BLDG_REAL_KIT.variantKey(V)+'_'+facing;
+  if(realGeoCache[key]) return realGeoCache[key];
+  const B=BLDG_REAL_KIT.build(V, {THREE, CARMESH, SCALE:DIM});
+  return realGeoCache[key]=metersToGeo(B, facing, B.mast||B.panel ? {mast:B.mast, panel:B.panel, rz:0, rx:-0.22, home:V.name==='apartment'} : null);
+}
+function buildHouseGeo(st, facing){
+  const V=HOUSE.variant(((st.r*2654435761) ^ (st.c*40503))>>>0);
+  const key=HOUSE.variantKey(V)+'_'+facing;
+  if(houseGeoCache[key]) return houseGeoCache[key];
+  const B=HOUSE.build(V, {THREE, CARMESH, SCALE:DIM});
+  return houseGeoCache[key]=metersToGeo(B, facing, Object.assign(HOUSE.anchors(V, B.top), {home:true}));
+}
+// m で組んだ部品を、建物の向きに回してワールド単位のジオメトリにする
+function metersToGeo(B, facing, A){
+  const k=1/DIM.mPerWu, a=facing*Math.PI/2, ca=Math.cos(a), sa=Math.sin(a);
+  const total=GROUP_ORDER.reduce((s,g)=>s+B[g].pos.length, 0);
+  const pos=new Float32Array(total), nrm=new Float32Array(total), col=new Float32Array(total), uv=new Float32Array(total/3*2);
+  const geo=new THREE.BufferGeometry();
+  let o=0;
+  GROUP_ORDER.forEach((g,gi)=>{
+    const b=B[g]; if(!b.pos.length) return;
+    for(let i=0;i<b.pos.length;i+=3){
+      pos[o+i]=(b.pos[i]*ca-b.pos[i+1]*sa)*k; pos[o+i+1]=(b.pos[i]*sa+b.pos[i+1]*ca)*k; pos[o+i+2]=b.pos[i+2]*k;
+      nrm[o+i]=b.nrm[i]*ca-b.nrm[i+1]*sa;     nrm[o+i+1]=b.nrm[i]*sa+b.nrm[i+1]*ca;     nrm[o+i+2]=b.nrm[i+2];
+    }
+    col.set(b.col, o); uv.set(b.uv, o/3*2);
+    geo.addGroup(o/3, b.pos.length/3, gi);
+    o+=b.pos.length;
+  });
+  geo.setAttribute('position', new THREE.BufferAttribute(pos,3));
+  geo.setAttribute('normal',   new THREE.BufferAttribute(nrm,3));
+  geo.setAttribute('color',    new THREE.BufferAttribute(col,3));
+  geo.setAttribute('uv',       new THREE.BufferAttribute(uv,2));
+  geo.userData.hVis=DIM.wu(B.top);
+  // 屋根の小物の置き場所を、建物の向きに回してワールド単位で持たせておく
+  const turn=p=>p&&[(p[0]*ca-p[1]*sa)*k, (p[0]*sa+p[1]*ca)*k, p[2]*k];
+  geo.userData.roof=A?{mast:turn(A.mast), panel:turn(A.panel), rz:A.rz+a, rx:A.rx, home:!!A.home}:null;
+  return geo;
+}
+// 色は頂点カラーに入っている。閉まっている (空き家の) 家は全体を暗く落とす。
+function houseMats(st, day, night){
+  const closed=st.state==='closed', base=closed?0x6a665f:0xffffff;
+  const mk=map=>new THREE.MeshLambertMaterial({color:base, vertexColors:true, map:map||null});
+  const facade=mk(day), trim=mk(), roof=mk(), sign=mk();
+  if(!closed){
+    facade.emissive=new THREE.Color(0xffffff); facade.emissiveMap=night; facade.emissiveIntensity=0;
+    sign.emissive=new THREE.Color(0xffc880);   sign.emissiveIntensity=0;
+  }
+  return [facade, trim, roof, sign];          // ★ GROUP_ORDER と同じ並び
+}
+
 function structMats(st){
   if(st.state==='construction')                      // 工事中 = 灰色の低い箱
     return new THREE.MeshLambertMaterial({color:0x8f8f86});
@@ -5775,6 +5901,8 @@ function structHeightK(st){
   return 1 + (k/(BLDG_H_STEPS-1)*2 - 1)*BLDG_H_VARY;
 }
 function structHeight(st){
+  if(isNewHouse(st)) return DIM.wu(HOUSE.HEIGHT);
+  if(realNameOf(st)) return buildRealGeo(st, 0).userData.hVis;       // 高さは向きによらない
   const bt=BLDG_TYPES[st.typeIdx%BLDG_TYPES.length];
   return st.state==='construction' ? CELL*0.3 : bt.height*CELL*structHeightK(st);
 }
@@ -6115,7 +6243,16 @@ function addStructMesh(S, st){
     return;
   }
   // 工事中はどのみち灰色の低い箱なので GLB を組まない
-  if(st.state!=='construction' && bldgModules()){
+  if(isNewHouse(st)){
+    // 敷地ごと組んであるので、通りへ寄せる・隣とくっつけるの対象にしない
+    const hash=((st.r*2654435761) ^ (st.c*40503)) >>> 0;
+    mesh=new THREE.Mesh(buildHouseGeo(st, structFacing(st, hash)), houseMats(st, houseTex, houseTexNight));
+    hVis=mesh.geometry.userData.hVis; zRest=0;
+  }else if(realNameOf(st)){
+    const hash=((st.r*2654435761) ^ (st.c*40503)) >>> 0;
+    mesh=new THREE.Mesh(buildRealGeo(st, structFacing(st, hash)), houseMats(st, realTex, realTexNight));
+    hVis=mesh.geometry.userData.hVis; zRest=0;
+  }else if(st.state!=='construction' && bldgModules()){
     const V=structVariant(st);
     const [ox,oy]=structOffset(V);
     cx+=ox; cy+=oy;
@@ -6212,7 +6349,8 @@ function stepRain(dt, cam){
 }
 
 // ── 木のジオメトリ ────────────────────────────────────────────────────────
-// 既定は glb/tree.glb を読む。無ければ従来の箱2つに落ちる (起動は止めない)。
+// 既定は src/streetlook.js の広葉樹。TREE_GLB にモデルのパスを書くとそれを読み
+// (以前の針葉樹は ./glb/tree.glb)、読めなければ従来の箱2つに落ちる (起動は止めない)。
 //   ・glTF は Y が上、この世界は Z が上なので X 軸まわりに +90度回す
 //   ・GLB の大きさはモデル任せなので、高さが TREE_GLB_H セルぶんになるよう正規化する
 //     ★ 観測側にも TREE_HEIGHT という別の定数がある (FPV_HEIGHTS のときレイキャスタが
@@ -6221,7 +6359,7 @@ function stepRain(dt, cam){
 //   ・材質は名前で幹/葉に振り分ける。GLB 側の baseColorFactor は灰色なので使わない
 //   ・**木は1本ずつ2メッシュのまま**にする。1メッシュにまとめると
 //     近接フェード (occluders) が幹と葉を別々に薄くできなくなる。
-const TREE_GLB    = process.env.TREE_GLB || './glb/tree.glb';
+const TREE_GLB    = process.env.TREE_GLB || '';
 // 木の高さ (セル単位)。以前の 0.9 は 6.95m の大木で、1.7m の住民と 5.7m の建物の
 // 間で明らかに浮いていた。scale.js のメートル指定から逆算する。
 const TREE_GLB_H  = DIM.TREE.h/CELL;
@@ -6231,7 +6369,12 @@ let _treeRaw=null, _treeRawTried=false;
 function treeRawParts(){
   if(_treeRawTried) return _treeRaw;
   _treeRawTried=true;
-  if(process.env.TREE_GLB==='0') return null;      // 明示的に箱へ戻す
+  if(TREE_GLB==='0') return null;                  // 明示的に箱へ戻す
+  if(!TREE_GLB){
+    _treeRaw=STREETLOOK.broadleaf(THREE, CELL*TREE_GLB_H);
+    console.log(`[Tree] 広葉樹を生成 (${(_treeRaw.trunk.idx.length+_treeRaw.leaf.idx.length)/3}三角形 / 高さ${DIM.toM(DIM.TREE.h).toFixed(1)}m)`);
+    return _treeRaw;
+  }
   const fp=path.isAbsolute(TREE_GLB)?TREE_GLB:path.join(__dirname, TREE_GLB);
   if(!fs.existsSync(fp)){
     console.warn(`[Tree] ${fp} が無い → 従来の箱で描画します`);
@@ -6295,17 +6438,20 @@ function makeTreeAssets(){
     const g=new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(part.pos,3));
     if(part.nrm) g.setAttribute('normal', new THREE.BufferAttribute(part.nrm,3));
+    if(part.col) g.setAttribute('color',  new THREE.BufferAttribute(part.col,3));
     g.setIndex(new THREE.BufferAttribute(part.idx,1));
     if(!part.nrm) g.computeVertexNormals();
     return g;
   };
+  // 頂点カラーを持つ部品 (生成した木) は色をそちらに任せる
+  const mat=(part, c)=>new THREE.MeshLambertMaterial(part && part.col ? {color:0xffffff, vertexColors:true} : {color:c});
   if(raw && (raw.trunk || raw.leaf)){
     return {
       glb:true,
       trunkGeo: raw.trunk ? mk(raw.trunk) : new THREE.BufferGeometry(),
       coneGeo : raw.leaf  ? mk(raw.leaf)  : new THREE.BufferGeometry(),
-      trunkMat:new THREE.MeshLambertMaterial({color:0x8a5a32}),
-      coneMat :new THREE.MeshLambertMaterial({color:0x4f9e44}),
+      trunkMat:mat(raw.trunk, 0x8a5a32),
+      coneMat :mat(raw.leaf,  0x4f9e44),
     };
   }
   return {
@@ -6341,7 +6487,9 @@ function addTreeMesh(S, r, c){
   if(mapTreeIdx.has(key)) return;
   const cx=c*CELL+CELL*.5, cy=r*CELL+CELL*.5;
   mapTreeIdx.set(key, mapTrees.length);
-  mapTrees.push({r,c,cx,cy});
+  // 向きと大きさを座標で振る (同じ形が同じ向きで並ぶと植木の列に見える)。街の乱数は使わない
+  const h=Math.imul((r*73856093 ^ c*19349663)>>>0, 0x9E3779B1)>>>0;
+  mapTrees.push({r,c,cx,cy, rot:((h>>>8)&0xFFFF)/0x10000*Math.PI*2, sc:1+(((h>>>24)/255)-0.5)*2*DIM.TREE.vary});
   // 透過判定 (updateOcclusionFade) は木も対象。1本 = 1 エントリにする
   // (以前は _t1/_t2 の 2 エントリだった。同じ場所を 2 回見る意味が無い)。
   occluders[key+'_t']={mesh:null, cx, cy, faded:false, tree:true};
@@ -6349,7 +6497,7 @@ function addTreeMesh(S, r, c){
 }
 
 const _mtP=new THREE.Vector3(), _mtQ=new THREE.Quaternion();
-const _mtS=new THREE.Vector3(1,1,1), _mtMat=new THREE.Matrix4();
+const _mtS=new THREE.Vector3(1,1,1), _mtMat=new THREE.Matrix4(), _mtZ=new THREE.Vector3(0,0,1);
 
 // ★ **チャンクに割る。** 全部を 1 本の InstancedMesh にすると描画呼は最小になるが、
 //   バウンディング球が街全体を覆うので three が剔れず、**寄りの画でも全部の木を
@@ -6381,8 +6529,8 @@ function rebuildMapTrees(S){
       const im=new THREE.InstancedMesh(geo, mat, list.length);
       im.instanceMatrix.setUsage(THREE.DynamicDrawUsage);   // 透過で潰すので書き換える
       list.forEach((t,i)=>{
-        _mtP.set(t.cx, t.cy, z); _mtS.set(1,1,1);
-        im.setMatrixAt(i, _mtMat.compose(_mtP, _mtQ.identity(), _mtS));
+        _mtP.set(t.cx, t.cy, z*t.sc); _mtS.set(t.sc,t.sc,t.sc);
+        im.setMatrixAt(i, _mtMat.compose(_mtP, _mtQ.setFromAxisAngle(_mtZ, t.rot), _mtS));
       });
       im.instanceMatrix.needsUpdate=true;
       markShadow(im, true, false);
@@ -6444,17 +6592,19 @@ function treeSetFaded(S, cellKey, faded){
   const pair=MapTreeInst.byChunk && MapTreeInst.byChunk.get(t.ck); if(!pair) return;
   const {trunk, leaf}=pair; if(!trunk||!leaf) return;
   // インスタンスを潰す / 戻す
-  const k=faded?0:1;
-  _mtP.set(t.cx, t.cy, MapTreeInst.zTrunk); _mtS.set(k,k,k);
-  trunk.setMatrixAt(t.ii, _mtMat.compose(_mtP, _mtQ.identity(), _mtS));
-  _mtP.set(t.cx, t.cy, MapTreeInst.zLeaf);
-  leaf.setMatrixAt(t.ii, _mtMat.compose(_mtP, _mtQ.identity(), _mtS));
+  const k=faded?0:t.sc;
+  _mtQ.setFromAxisAngle(_mtZ, t.rot);
+  _mtP.set(t.cx, t.cy, MapTreeInst.zTrunk*t.sc); _mtS.set(k,k,k);
+  trunk.setMatrixAt(t.ii, _mtMat.compose(_mtP, _mtQ, _mtS));
+  _mtP.set(t.cx, t.cy, MapTreeInst.zLeaf*t.sc);
+  leaf.setMatrixAt(t.ii, _mtMat.compose(_mtP, _mtQ, _mtS));
   trunk.instanceMatrix.needsUpdate=true; leaf.instanceMatrix.needsUpdate=true;
   if(faded){
     const g=treeGhost(S); if(!g) return;
     g.key=cellKey;
-    g.trunk.position.set(t.cx, t.cy, MapTreeInst.zTrunk);
-    g.cone .position.set(t.cx, t.cy, MapTreeInst.zLeaf);
+    g.trunk.position.set(t.cx, t.cy, MapTreeInst.zTrunk*t.sc);
+    g.cone .position.set(t.cx, t.cy, MapTreeInst.zLeaf*t.sc);
+    for(const m of [g.trunk,g.cone]){ m.rotation.z=t.rot; m.scale.setScalar(t.sc); }
     g.trunk.visible=g.cone.visible=true;
   }else{
     for(const g of _treeGhosts) if(g.key===cellKey){
@@ -6546,6 +6696,7 @@ function rebuildGround(S){
   const curbSlots = markOn ? roadCurbs() : null;
   // セルごとの微妙な明暗。一面べったり同じ色だと板に見えるので、
   // 位置から決まる固定のばらつきを乗せる (毎回変わるとちらつく)。
+  const lotTint = groundTex.road && groundTex.road.userData.asphalt ? 2.0 : 1;
   const jit=(r,c)=>1 + (((r*73856093 ^ c*19349663) & 255)/255 - 0.5)*2*AO_NOISE;
   for(let r=0;r<GRID;r++)for(let c=0;c<GRID;c++){
     // このセルが属するチャンクの蓄積先。以下の本体は分割前と同じ名前で書けるよう
@@ -6574,7 +6725,8 @@ function rebuildGround(S){
     // 建物は幅がセルの 0.8 倍しかないので、足元に2割ぶんの余白が出るのも同じ理由。
     //   建物の足元 → 道と同じ舗装 (歩道に見える)
     //   木の足元   → 芝生
-    if(t===BUILDING){ pushQuad(road,  CELL*GROUND_FILL, cx, cy, .008, ao, tint); continue; }
+    //   アスファルトは暗いので、敷地の下だけ明るくしてコンクリートに見せる (敷地の縁に黒い筋が出ない)
+    if(t===BUILDING){ pushQuad(road,  CELL*GROUND_FILL, cx, cy, .008, ao, tint*lotTint); continue; }
     if(t===TREE)    { pushQuad(grass, CELL*GROUND_FILL, cx, cy, .005, ao, tint); continue; }
     if(t!==OTHER) continue;
     const f=CITY?CITY.foot[r*GRID+c]:0;
@@ -6693,6 +6845,7 @@ function rebuildStreetTrees(S){
       spots.push([c*CELL+CELL*.5 + dc*CELL*0.40, r*CELL+CELL*.5 + dr*CELL*0.40,
                   hash(r,c,1), DIM.TREE.streetH]);
     }else if(t===BUILDING){
+      if(isRealLot(structAt(r,c))) continue;           // 実寸の建物は敷地に自分の庭木を持つ
       if(hash(r,c,2)>GAP_TREE_P) continue;
       const sx=hash(r,c,3)<0.5?-1:1, sy=hash(r,c,4)<0.5?-1:1;
       if(isRoad(r,c+sx) || isRoad(r+sy,c)) continue;   // 道に面した側は歩道なので置かない
@@ -14407,6 +14560,25 @@ function rebuildTechProps(){
     const isHome=HOME_IDX.includes(st.typeIdx), tall=top>=CELL*1.6;
     const ox=((hash&7)/7-0.5)*CELL*0.3, oy=(((hash>>3)&7)/7-0.5)*CELL*0.3;
     const x=o.cx+ox, y=o.cy+oy;
+    // 実寸の家。従来の小物は人に対して大きすぎる (アンテナ 4.3m / パラボラ 径 2.5m) ので縮め、
+    // 屋根の形に合わせた場所に置く。
+    const real=isRealLot(st), rf=real && o.mesh.geometry.userData.roof;
+    if(real && !rf) continue;                      // 屋根に物を載せない形 (神社・競技場など)
+    if(rf){
+      const mx=o.cx+rf.mast[0], my=o.cy+rf.mast[1], mz=rf.mast[2];
+      if(era===0 && rf.home && n.rod<TECH_PROP_CAP){
+        _tpSet(TechInst.rod, n.rod++, mx, my, mz+CELL*0.075, 0, 0, 0.36);
+        _tpSet(TechInst.bar, n.bar++, mx, my, mz+CELL*0.140, (hash&3)*0.6, 0, 0.36);
+      }else if(era===1 && (rf.home || (hash&3)===0) && n.dish<TECH_PROP_CAP){
+        _tpSet(TechInst.dish, n.dish++, mx, my, mz+CELL*0.035, (hash&7)*0.8, 0.9, 0.28);
+      }else if(era===2 && top>=DIM.wu(15) && n.mast<TECH_PROP_CAP){     // 携帯の基地局 (約 4m)
+        _tpSet(TechInst.mast, n.mast++, mx, my, mz+CELL*0.20, 0, 0, 0.45);
+        _tpSet(TechInst.lamp, n.lamp++, mx, my, mz+CELL*0.41, 0, 0, 0.45);
+      }else if(era===3 && (rf.home || (hash&1)===0) && n.solar<TECH_PROP_CAP){
+        _tpSet(TechInst.solar, n.solar++, o.cx+rf.panel[0], o.cy+rf.panel[1], rf.panel[2], rf.rz, rf.rx, 0.75);
+      }
+      continue;
+    }
     if(era===0 && isHome && n.rod<TECH_PROP_CAP){          // テレビのアンテナ
       _tpSet(TechInst.rod, n.rod++, x, y, top+CELL*0.22, 0);
       _tpSet(TechInst.bar, n.bar++, x, y, top+CELL*0.36, (hash&3)*0.6);
