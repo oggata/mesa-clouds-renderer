@@ -3413,14 +3413,15 @@ function mindPickAt(nx, ny){
   for(let i=0;i<agents.length;i++){
     const a=agents[i], m=agentMeshes[i];
     if(!a || MW.isIndoors(a) || (m && (m.visible===false || m.userData.onScreen===false))) continue;
-    if(m) v.set(m.position.x, m.position.y, (m.position.z||0)+0.5);
-    else  v.set(a.y*CELL+CELL*.5, a.x*CELL+CELL*.5, 0.5);
+    if(m) v.set(m.position.x, m.position.y, (m.position.z||0)+AGENT_H*0.5);   // 体の真ん中 (身長の半分) を狙う
+    else  v.set(a.y*CELL+CELL*.5, a.x*CELL+CELL*.5, AGENT_H*0.5);
     v.project(mainCam);
     if(v.z>1 || v.z<-1) continue;                                   // カメラの後ろ / 遠すぎる
     const sx=(v.x+1)/2*WIDTH, sy=(1-v.y)/2*HEIGHT, d=(sx-px)**2+(sy-py)**2;
     if(d<bd){ bd=d; best=i; }
   }
   mindPick = best>=0 ? {aid:agents[best].aid, until:Date.now()+2500} : null;
+  if(process.env.MIND_DEBUG==='1') console.log(`[Mind] カーソル (${px|0},${py|0}) → ${best>=0 ? `${agents[best].name} (${Math.sqrt(bd).toFixed(0)}px)` : 'だれもいない'}`);
 }
 function mindTarget(){
   if(!MIND_ON || MOVE_MODE!=='wm' || !wmDec || !hudScene) return null;
@@ -3456,7 +3457,9 @@ async function refreshMind(a){
            : looked ? (JA_HUD?'目で見た':'looked')
            : (JA_HUD?`見ていない あと${nextIn} tick`:`imagining, look in ${nextIn}`);
   const stCol = inside ? '#9fb3ad' : looked ? green : '#9fd8c8';
-  const name = mindPick && mindPick.aid===a.aid && (camTargetIdx===0 || agents[camTargetIdx-1]!==a) ? `${a.name} ` : '';
+  // カーソルで選んだ人なら、2 行目を名前にする (1 行目に足すと「あと N tick」がはみ出す)
+  const name = mindPick && mindPick.aid===a.aid && (camTargetIdx===0 || agents[camTargetIdx-1]!==a) ? a.name : '';
+  const note = name || (JA_HUD?`${WM_LOOK} tick に 1 回だけ目で見る`:`eyes open 1 tick in ${WM_LOOK}`);
   const tile=(x, href, label, border)=>
       `<rect x="${x}" y="${pad}" width="${T}" height="${T}" rx="${_hs(3)}" fill="#0b1418"/>`
     + (href ? `<image x="${x}" y="${pad}" width="${T}" height="${T}" href="${href}" preserveAspectRatio="none"/>`
@@ -3471,9 +3474,9 @@ async function refreshMind(a){
     +tile(pad*2+T, mind, JA_HUD?'頭の中':'mind', inside||!z ? null : looked ? green : blue)
     +`<circle cx="${pad+_hs(4)}" cy="${pad+T+_hs(10)}" r="${_hs(3.5)}" fill="${stCol}"/>`
     +`<text x="${pad+_hs(12)}" y="${pad+T+_hs(14)}" font-size="${_hs(11)}" fill="${stCol}" font-family="${HUD_FACE_T}">`
-    +`${_esc(hudFit(name+st, MIND_W-pad*2-_hs(14), _hs(11)))}</text>`
+    +`${_esc(hudFit(st, MIND_W-pad*2-_hs(14), _hs(11)))}</text>`
     +`<text x="${pad+_hs(12)}" y="${pad+T+_hs(27)}" font-size="${_hs(9)}" fill="#7f9c95" font-family="${HUD_FACE_T}">`
-    +`${_esc(hudFit(JA_HUD?`${WM_LOOK} tick に 1 回だけ目で見る`:`eyes open 1 tick in ${WM_LOOK}`, MIND_W-pad*2-_hs(14), _hs(9)))}</text>`
+    +`${_esc(hudFit(note, MIND_W-pad*2-_hs(14), _hs(9)))}</text>`
     +`</svg>`);
   if(hudMind){ hudScene.remove(hudMind); hudMind.material.map.dispose(); hudMind.material.dispose(); hudMind.geometry.dispose(); }
   hudMind=hudPlane(MIND_W, MIND_H, tex);
